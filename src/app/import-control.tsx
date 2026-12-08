@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { useBbContext, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../contract.js";
+import { clearSelection, selectAllEligible } from "../import-selection.js";
 
 type ImportSession = {
   id: string;
@@ -127,6 +128,26 @@ export function ImportControl() {
       {open ? (
         <div>
           {sessions.length === 0 ? <p>No sessions on this host.</p> : null}
+          <div className="oc-import__select">
+            <button
+              type="button"
+              className="oc-settings__btn"
+              onClick={() =>
+                setSelected((current) => selectAllEligible(sessions, current))
+              }
+              disabled={busy || sessions.length === 0}
+            >
+              Select all
+            </button>
+            <button
+              type="button"
+              className="oc-settings__btn"
+              onClick={() => setSelected(clearSelection(sessions))}
+              disabled={busy || sessions.length === 0}
+            >
+              Select none
+            </button>
+          </div>
           <ul>
             {sessions.map((session) => (
               <li key={session.id}>
