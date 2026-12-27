@@ -1,7 +1,11 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../contract.js";
-import { suggestImportProject } from "../import-environment.js";
+import { matchImportProject } from "../import-environment.js";
+import { importRowState, prepareImportJobs, runImportBatch, shouldNavigateAfterRetry, startImportBatch, type ImportResult } from "./import-batch.js";
+
+const CREATE_PROJECT = "create-project";
+const existingProject = (id: string) => `project:${id}`;
 
 type ImportSession = {
   id: string;
@@ -10,70 +14,199 @@ type ImportSession = {
   blocked: boolean;
   blockReason: string | null;
   alreadyImported: boolean;
+  restoreState?: "pending" | "failed";
 };
 
 export function ImportControl() {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
-  const [projects, setProjects] = useState<Array<{ id: string; name: string; paths: string[] }>>([]);
-  const [projectOverride, setProjectOverride] = useState<string>();
+  const mounted = useRef(false);
+  const generation = useRef(0);
+  const working = useRef(false);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    generation.current++;
+    working.current = false;
+    return () => {
+      mounted.current = false;
+      generation.current++;
+    };
+  }, []);
+  const [projects, setProjects] = useState<Array<{ id: string; name: string; paths: string[] }>>(
+    [],
+  );
+  const [overrides, setOverrides] = useState<Record<string, string>>({});
   const [open, setOpen] = useState(false);
   const [hostId, setHostId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<ImportSession[]>([]);
-  const [selected, setSelected] = useState<Record<string, boolean>>({});
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [results, setResults] = useState<Record<string, ImportResult>>({});
+  const [imported, setImported] = useState<Record<string, string>>({});
+  const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const selectedSessions = sessions.filter((row) => selected[row.id] && !row.blocked);
-  const session = selectedSessions[0];
-  const chosenProjectId = projectOverride ??
-    (session?.directory ? suggestImportProject(session.directory, projects) : null) ?? "";
+  const eligible = sessions.filter(
+    (row) => importRowState(row, Boolean(imported[row.id])).eligible,
+  );
+  const selectedRows = eligible.filter((row) => selected.has(row.id));
+  const failedRows = sessions.filter((row) => results[row.id]?.error !== undefined);
+  const previousImports = sessions.filter((row) =>
+    !row.restoreState && !row.blocked && !results[row.id]?.threadId &&
+    (row.alreadyImported || imported[row.id]),
+  );
+  const projectFor = (row: ImportSession) => {
+    const match = row.directory ? matchImportProject(row.directory, projects) : null;
+    return overrides[row.id] ?? (match?.kind === "match" ? existingProject(match.projectId)
+      : match?.kind === "none" ? CREATE_PROJECT : "");
+  };
+  const assignmentRows = eligible.filter(
+    (row) => selected.has(row.id) || results[row.id]?.error !== undefined,
+  );
+  const unresolved = assignmentRows.filter((row) => !projectFor(row) || projectFor(row) === CREATE_PROJECT);
+  const suggested = assignmentRows.filter((row) => projectFor(row) && projectFor(row) !== CREATE_PROJECT);
+  const selectedUnresolved = selectedRows.some((row) => !projectFor(row));
+  const retryUnresolved = failedRows.some((row) => !projectFor(row));
+
+  function beginWork() {
+    if (working.current) return null;
+    working.current = true;
+    const lifetime = generation.current;
+    setBusy(true);
+    setError(null);
+    return () => mounted.current && generation.current === lifetime;
+  }
+
+  function endWork(active: () => boolean) {
+    if (active()) {
+      working.current = false;
+      setBusy(false);
+    }
+  }
 
   async function load() {
+    const active = beginWork();
+    if (!active) return;
     setOpen(true);
-    setBusy(true);
     setLoading(true);
     setLoaded(false);
-    setError(null);
     setSessions([]);
     setHostId(null);
-    setSelected({});
-    setProjectOverride(undefined);
+    setSelected(new Set());
+    setOverrides({});
+    setResults({});
+    setImported({});
+    setProgress(null);
     try {
       const listed = await rpc.call("listImport", null);
+      if (!active()) return;
       setHostId(listed.hostId);
       setSessions(listed.sessions);
       setProjects(listed.projects);
       setLoaded(true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (active()) setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
-      setBusy(false);
-      setLoading(false);
+      if (active()) {
+        setLoading(false);
+      }
+      endWork(active);
     }
   }
 
-  async function openSelected() {
-    if (!session || (!session.alreadyImported && !chosenProjectId)) return;
-    setBusy(true);
-    setError(null);
-    try {
-      if (!hostId) {
-        setError("No enrolled host.");
-        return;
-      }
-      const { threadId } = await rpc.call("openImported", {
-        ...(chosenProjectId ? { projectId: chosenProjectId } : {}),
-        hostId,
-        sessionId: session.id,
-      });
-      navigate.toThread(threadId);
-    } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
-    } finally {
-      setBusy(false);
+  async function importRows(rows: ImportSession[], retry: boolean) {
+    const jobs = prepareImportJobs(
+      rows.map((row) => projectFor(row) === CREATE_PROJECT
+        ? { sessionId: row.id, createProjectFrom: row.directory ?? "" }
+        : { sessionId: row.id, projectId: projectFor(row).slice("project:".length) }),
+      results,
+    );
+    if (working.current || !jobs?.length) return;
+    if (!hostId) {
+      setError("No enrolled host.");
+      return;
     }
+    const active = beginWork();
+    if (!active) return;
+    const navigateSingle = retry ? shouldNavigateAfterRetry(jobs, results) : jobs.length === 1;
+    setResults(startImportBatch(results, retry));
+    setProgress({ completed: 0, total: jobs.length });
+    try {
+      await runImportBatch(
+        jobs,
+        (job) => rpc.call("openImported", { hostId, ...job }),
+        active,
+        (job, result, completed) => {
+          const recorded = result.error !== undefined
+            ? { ...result, navigateOnRetry: retry ? results[job.sessionId]?.navigateOnRetry : navigateSingle }
+            : result;
+          setResults((previous) => ({ ...previous, [job.sessionId]: recorded }));
+          setProgress({ completed, total: jobs.length });
+          const threadId = result.threadId;
+          if (threadId) {
+            setImported((previous) => ({ ...previous, [job.sessionId]: threadId }));
+            setSelected((previous) => {
+              const next = new Set(previous);
+              next.delete(job.sessionId);
+              return next;
+            });
+            if (navigateSingle) navigate.toThread(threadId);
+          }
+        },
+      );
+    } finally {
+      endWork(active);
+    }
+  }
+
+  async function openExisting(row: ImportSession) {
+    if (working.current) return;
+    if (!hostId) {
+      setError("No enrolled host.");
+      return;
+    }
+    const active = beginWork();
+    if (!active) return;
+    try {
+      const { threadId } = await rpc.call("openImported", { hostId, sessionId: row.id });
+      if (active()) {
+        setImported((previous) => ({ ...previous, [row.id]: threadId }));
+        setSessions((previous) => previous.map((session) => session.id === row.id
+          ? { ...session, alreadyImported: true, restoreState: undefined } : session));
+        navigate.toThread(threadId);
+      }
+    } catch (cause) {
+      if (active()) setError(cause instanceof Error ? cause.message : String(cause));
+    } finally {
+      endWork(active);
+    }
+  }
+
+  function projectSelector(row: ImportSession) {
+    return (
+      <label className="oc-settings__field" key={row.id}>
+        Project for {row.title ?? row.id}
+        <select
+          value={projectFor(row)}
+          disabled={busy}
+          onChange={(event) => {
+            const value = event.target.value;
+            setOverrides((previous) => ({ ...previous, [row.id]: value }));
+          }}
+        >
+          <option value="">Choose a project</option>
+          {row.directory && matchImportProject(row.directory, projects).kind === "none" ? (
+            <option value={CREATE_PROJECT}>Add project from {row.directory}</option>
+          ) : null}
+          {projects.map((project) => (
+            <option key={project.id} value={existingProject(project.id)}>
+              {project.name}
+            </option>
+          ))}
+        </select>
+      </label>
+    );
   }
 
   return (
@@ -92,56 +225,150 @@ export function ImportControl() {
       {open ? (
         <div>
           {loading ? <p role="status">Loading sessions…</p> : null}
-          {loaded && sessions.length === 0 ? <p>No sessions on this host.</p> : null}
+          {loaded && !hostId ? <p>Connect a host to bb to list OpenCode sessions.</p> : null}
+          {loaded && hostId && sessions.length === 0 ? <p>No sessions on this host.</p> : null}
+          {loaded && eligible.length > 0 ? (
+            <div className="oc-import__selection">
+              <button
+                type="button"
+                className="oc-settings__btn"
+                disabled={busy || selectedRows.length === eligible.length}
+                onClick={() => setSelected(new Set(eligible.map((row) => row.id)))}
+              >
+                Select all eligible
+              </button>
+              <button
+                type="button"
+                className="oc-settings__btn"
+                disabled={busy || selected.size === 0}
+                onClick={() => setSelected(new Set())}
+              >
+                Clear selection
+              </button>
+            </div>
+          ) : null}
           <ul className="oc-import__list">
             {sessions.map((row) => (
               <li key={row.id}>
                 <label>
                   <input
                     type="checkbox"
-                    checked={Boolean(selected[row.id])}
-                    disabled={row.blocked || busy}
+                    checked={selected.has(row.id)}
+                    disabled={
+                      busy ||
+                      row.blocked ||
+                      Boolean(row.restoreState) ||
+                      row.alreadyImported ||
+                      Boolean(imported[row.id])
+                    }
                     onChange={(event) => {
-                      const next = { ...selected, [row.id]: event.target.checked };
-                      const first = sessions.find((candidate) => next[candidate.id] && !candidate.blocked);
-                      if (first?.id !== session?.id) setProjectOverride(undefined);
-                      setSelected(next);
+                      const checked = event.target.checked;
+                      setSelected((previous) => {
+                        const next = new Set(previous);
+                        if (checked) next.add(row.id);
+                        else next.delete(row.id);
+                        return next;
+                      });
                     }}
                   />
                   <span>
-                    {row.title ?? row.id}{row.alreadyImported ? " — Already imported" : ""}
-                    {row.blockReason ? ` — ${row.blockReason}` : ""}
+                    {row.title ?? row.id}
+                    {row.restoreState ? ` — Restore ${row.restoreState}` : row.alreadyImported || imported[row.id] ? " — Already imported" : ""}
+                    {!row.restoreState && !row.alreadyImported && row.blockReason ? ` — ${row.blockReason}` : ""}
                   </span>
                 </label>
+                {row.restoreState ? (
+                  <button type="button" className="oc-settings__btn" disabled={busy}
+                    onClick={() => void openExisting(row)}>
+                    {row.restoreState === "pending" ? "Check status" : "Retry"}
+                  </button>
+                ) : null}
               </li>
             ))}
           </ul>
           <div className="oc-import__actions">
-            {session && !session.alreadyImported ? (
-              <label className="oc-settings__field">
-                Project
-                <select
-                  value={chosenProjectId}
-                  onChange={(event) => setProjectOverride(event.target.value)}
-                  disabled={busy}
-                >
-                  <option value="">Choose a project</option>
-                  {projects.map((project) => (
-                    <option key={project.id} value={project.id}>{project.name}</option>
-                  ))}
-                </select>
-              </label>
+            {unresolved.map(projectSelector)}
+            {assignmentRows.some((row) => projectFor(row) === CREATE_PROJECT) ? (
+              <p>Import will add projects for the selected directories if they do not already match a project.</p>
             ) : null}
-            {loaded && sessions.length > 0 && !session ? <p>Select at least one session to open.</p> : null}
-            {session && !session.alreadyImported && !chosenProjectId ? <p>Choose a project to import this session.</p> : null}
+            {suggested.length === 1 ? suggested.map(projectSelector) : null}
+            {suggested.length > 1 ? (
+              <details>
+                <summary>Review project assignments ({suggested.length})</summary>
+                {suggested.map(projectSelector)}
+              </details>
+            ) : null}
+            {selectedRows.length === 0 && loaded && eligible.length > 0 ? (
+              <p>Select sessions to import.</p>
+            ) : null}
+            {selectedUnresolved ? (
+              <p>Choose a project for each selected session before importing.</p>
+            ) : null}
             <button
               type="button"
               className="oc-settings__btn"
-              onClick={() => void openSelected()}
-              disabled={busy || !session || (!session.alreadyImported && !chosenProjectId)}
+              onClick={() => void importRows(selectedRows, false)}
+              disabled={busy || !selectedRows.length || selectedUnresolved}
             >
-              {selectedSessions.length > 1 ? "Open first selected" : "Open selected"}
+              Import selected{selectedRows.length ? ` (${selectedRows.length})` : ""}
             </button>
+            {progress ? (
+              <p role="status">
+                Processed {progress.completed} of {progress.total} sessions.
+              </p>
+            ) : null}
+            {sessions.map((row) => {
+              const result = results[row.id];
+              if (!result) return null;
+              const { error, threadId } = result;
+              const title = row.title ?? row.id;
+              return (
+                <div key={row.id}>
+                  <span>
+                    {title}: {error !== undefined ? `Failed — ${error}` : "Imported"}
+                  </span>{" "}
+                  {threadId ? (
+                    <button
+                      type="button"
+                      className="oc-settings__btn"
+                      aria-label={`Open ${title}`}
+                      disabled={busy}
+                      onClick={() => navigate.toThread(threadId)}
+                    >
+                      Open
+                    </button>
+                  ) : null}
+                </div>
+              );
+            })}
+            {failedRows.length ? (
+              <button
+                type="button"
+                className="oc-settings__btn"
+                disabled={busy || retryUnresolved}
+                onClick={() => void importRows(failedRows, true)}
+              >
+                Retry failed
+              </button>
+            ) : null}
+            {previousImports.length > 0 ? (
+              <details>
+                <summary>Already imported sessions</summary>
+                {previousImports.map((row) => (
+                    <div key={row.id}>
+                      {row.title ?? row.id}{" "}
+                      <button
+                        type="button"
+                        className="oc-settings__btn"
+                        disabled={busy}
+                        onClick={() => imported[row.id] ? navigate.toThread(imported[row.id]) : void openExisting(row)}
+                      >
+                        Open
+                      </button>
+                    </div>
+                  ))}
+              </details>
+            ) : null}
             {error ? <p role="alert">{error}</p> : null}
           </div>
         </div>

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
+import { posix, win32 } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, rpcContract } from "./contract.js";
@@ -12,6 +13,8 @@ import {
 import { PROVIDER_DISPLAY_NAME, PROVIDER_ID, SDK_PIN } from "./src/identity.js";
 import {
   resolveImportEnvironment,
+  matchImportProject,
+  normalizePath,
 } from "./src/import-environment.js";
 import { IMPORT_COMPLETION, IMPORT_INPUT, isImportInput } from "./src/import-input.js";
 import {
@@ -111,6 +114,7 @@ type ImportRuntime = {
   };
 };
 type ImportMetadata = { token: string; hostId: string; sessionId: string };
+type ImportRequest = { projectId?: string; createProjectFrom?: string; hostId: string; sessionId: string; parentThreadId?: string };
 type ImportAttempt = ImportMetadata & { projectId: string; startedAt: number; threadId?: string; retryQueued?: boolean };
 type ImportIdentity = {
   thread: ReturnType<typeof fullThreadFields>;
@@ -127,6 +131,8 @@ const IMPORT_WAIT_MS = 30_000;
 const IMPORT_POLL_MS = 250;
 const IMPORT_CLAIM_WAIT_MS = 10_000;
 const IMPORT_CLAIM_POLL_MS = 100;
+const IMPORT_LOOKUP_CONCURRENCY = 8;
+const completedImports = new WeakMap<BbPluginApi, Set<string>>();
 // Reuse discovery for already-listed roots. Any explicit import writes a
 // durable attempt under the session claim before spawning; a repeat or an
 // ambiguous attempt always reconciles against BB before creating anything.
@@ -523,36 +529,40 @@ export default async function plugin(bb: BbPluginApi) {
       if (!hostId) return { hostId: null, sessions: [], projects: [] };
       const listed = requireDiscovery(await host.call("listSessions", {}, { hostId }));
       const importedThreads = await importThreadIdentities(bb, hostId);
-      const imported = new Set(importedThreads.keys());
       const roots = listed.sessions.filter((session) => !session.parentID);
+      const states = await mapConcurrent(roots, IMPORT_LOOKUP_CONCURRENCY, async (session) => {
+        const identity = importedThreads.get(session.id);
+        if (!identity) return undefined;
+        if (!identity.metadata || await importCompleted(bb, identity.thread.id!, session.id, identity.metadata.token)) return "completed" as const;
+        return identity.thread.status === "error" ? "failed" as const : "pending" as const;
+      });
+      const completed = new Set(roots.filter((_, i) => states[i] === "completed").map((row) => row.id));
       discoveredRoots.set(bb, {
         hostId,
         expiresAt: Date.now() + IMPORT_SETTLEMENT_MS,
-        sessions: new Set(roots.filter((session) => !imported.has(session.id)).map((session) => session.id)),
+        sessions: new Set(roots.filter((session) => !importedThreads.has(session.id)).map((session) => session.id)),
       });
-      const projects = (await bb.sdk.projects.list({ includePersonal: true })).map((project) => ({
-        id: project.id,
-        name: project.name,
-        paths: project.sources.filter((source) => source.hostId === hostId).map((source) => source.path),
-      }));
+      const projects = await loadImportProjects(bb, hostId);
       return {
         hostId,
         projects,
-        sessions: roots.map((session) => {
+        sessions: roots.map((session, index) => {
+          const state = states[index];
           const classified = classifyImportRow({
             id: session.id,
             directory: session.directory,
             running: session.running,
-            importedIds: imported,
+            importedIds: completed,
           });
           return {
             id: session.id,
             title: session.title,
             directory: session.directory,
             parentID: session.parentID,
-            blocked: classified.blocked,
-            blockReason: classified.blockReason,
+            blocked: state && state !== "completed" ? false : classified.blocked,
+            blockReason: state && state !== "completed" ? null : classified.blockReason,
             alreadyImported: classified.alreadyImported,
+            ...(state && state !== "completed" ? { restoreState: state } : {}),
           };
         }),
       };
@@ -1164,6 +1174,26 @@ async function listProjectThreads(bb: BbPluginApi) {
   });
 }
 
+async function loadImportProjects(bb: BbPluginApi, hostId: string) {
+  return (await bb.sdk.projects.list({ includePersonal: true })).map((project) => ({
+    id: project.id,
+    name: project.name,
+    paths: project.sources.filter((source) => source.hostId === hostId).map((source) => source.path),
+  }));
+}
+
+async function mapConcurrent<T, R>(items: T[], concurrency: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results = new Array<R>(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]!);
+    }
+  }));
+  return results;
+}
+
 async function importThreadIdentities(bb: BbPluginApi, hostId: string) {
   const sdk = bb.sdk.threads as ImportThreads;
   const result = new Map<string, ImportIdentity>();
@@ -1178,7 +1208,7 @@ async function importThreadIdentities(bb: BbPluginApi, hostId: string) {
       const metadataByThread = new Map(metadata.map((entry) => [
         entry.threadId, parseImportMetadata(entry.metadata.openCodeImport),
       ]));
-      const matches = await Promise.all(opencode.map(async (item) => {
+      const matches = await mapConcurrent(opencode, IMPORT_LOOKUP_CONCURRENCY, async (item) => {
         const thread = fullThreadFields(item);
         const metadata = metadataByThread.get(item.id);
         if (metadata) {
@@ -1192,7 +1222,7 @@ async function importThreadIdentities(bb: BbPluginApi, hostId: string) {
           limit: "20",
         }));
         return sessionId ? { sessionId, thread } : null;
-      }));
+      });
       for (const match of matches) {
         // Preserve the established preference for a live thread over an archived duplicate.
         if (match && !result.has(match.sessionId)) result.set(match.sessionId, match);
@@ -1233,7 +1263,7 @@ async function reopenImport(bb: BbPluginApi, threadId: string, metadata: ImportM
   const thread = await bb.sdk.threads.get({ threadId });
   if ((thread.status !== "error" && thread.status !== "idle") ||
       (thread as { queuedMessageCount?: number }).queuedMessageCount) return;
-  if (await importCompleted(bb, threadId, metadata.sessionId)) return;
+  if (await importCompleted(bb, threadId, metadata.sessionId, metadata.token)) return;
   const attempt = await bb.storage.kv.get<ImportAttempt>(importKey(metadata.hostId, metadata.sessionId));
   // An idle thread can still be waiting for asynchronous provisioning. Never
   // enqueue a second bootstrap until that window has expired.
@@ -1245,7 +1275,9 @@ async function reopenImport(bb: BbPluginApi, threadId: string, metadata: ImportM
   await bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: importBootstrapInput });
 }
 
-async function importCompleted(bb: BbPluginApi, threadId: string, sessionId: string): Promise<boolean> {
+async function importCompleted(bb: BbPluginApi, threadId: string, sessionId: string, token?: string): Promise<boolean> {
+  const cacheKey = token ? JSON.stringify([threadId, sessionId, token]) : undefined;
+  if (cacheKey && completedImports.get(bb)?.has(cacheKey)) return true;
   let beforeSeq: string | undefined;
   while (true) {
     const events = await bb.sdk.threads.events.list({
@@ -1254,16 +1286,23 @@ async function importCompleted(bb: BbPluginApi, threadId: string, sessionId: str
     });
     if (events.some((row) => row.type === "thread/extensionState/updated" &&
           row.data.kind === IMPORT_COMPLETION &&
-          (row.data.payload as { sessionId?: string } | null)?.sessionId === sessionId)) return true;
+          (row.data.payload as { sessionId?: string } | null)?.sessionId === sessionId)) {
+      if (cacheKey) {
+        let cache = completedImports.get(bb);
+        if (!cache) completedImports.set(bb, cache = new Set());
+        cache.add(cacheKey);
+      }
+      return true;
+    }
     if (events.length < 100) break;
     beforeSeq = String(events[events.length - 1]!.seq);
   }
   return false;
 }
 
-export async function waitForImport(bb: BbPluginApi, threadId: string, sessionId: string, newlyCreated = false): Promise<void> {
+export async function waitForImport(bb: BbPluginApi, threadId: string, sessionId: string, newlyCreated = false, clock: { now(): number; delay(ms: number): Promise<void> } = { now: Date.now, delay }): Promise<void> {
   let observedActive = newlyCreated;
-  const deadline = Date.now() + IMPORT_WAIT_MS;
+  const deadline = clock.now() + IMPORT_WAIT_MS;
   do {
     if (await importCompleted(bb, threadId, sessionId)) return;
     const thread = await bb.sdk.threads.get({ threadId });
@@ -1271,15 +1310,15 @@ export async function waitForImport(bb: BbPluginApi, threadId: string, sessionId
     if (thread.status === "error" && observedActive) {
       throw new Error("OpenCode history import failed. Open the session again to retry on the same thread.");
     }
-    await delay(IMPORT_POLL_MS);
-  } while (Date.now() < deadline);
+    await clock.delay(IMPORT_POLL_MS);
+  } while (clock.now() < deadline);
   throw new Error("OpenCode history import is still pending. Open the session again shortly to check or retry on the same thread.");
 }
 
 async function openImported(
   bb: BbPluginApi,
   host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
-  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+  input: ImportRequest,
 ): Promise<{ threadId: string; created: boolean }> {
   const key = importKey(input.hostId, input.sessionId);
   const active = importInFlight.get(key);
@@ -1296,7 +1335,7 @@ async function openImported(
 async function openImportedOnce(
   bb: BbPluginApi,
   host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
-  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+  input: ImportRequest,
 ): Promise<{ threadId: string; created: boolean }> {
   const hosts = await bb.sdk.hosts.list();
   if (!hosts.some((entry) => entry.id === input.hostId)) throw new Error("Selected host is not enrolled");
@@ -1339,7 +1378,7 @@ async function withImportClaim<T>(
 async function restoreImportedThread(
   bb: BbPluginApi,
   host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
-  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+  input: ImportRequest,
 ): Promise<{ threadId: string; created: boolean; waitForCompletion: boolean }> {
   const markerKey = importKey(input.hostId, input.sessionId);
   const hint = await bb.storage.kv.get<ImportAttempt>(markerKey);
@@ -1384,16 +1423,32 @@ async function restoreImportedThread(
     const parentSessionId = await resolveSessionId(bb, input.parentThreadId, parent.providerThreadId);
     if (!parentSessionId || snapshot.parentID !== parentSessionId) throw new Error("OpenCode session is not a child of this thread");
   }
-  const projectId = parent?.projectId ?? input.projectId;
+  const lastAttempt = await bb.storage.kv.get<ImportAttempt>(markerKey);
+  if (lastAttempt && Date.now() - lastAttempt.startedAt < IMPORT_SETTLEMENT_MS) {
+    throw new Error("The previous import may still be starting. Try opening the session again shortly.");
+  }
+  let projectId = parent?.projectId ?? input.projectId;
+  if (!projectId && input.createProjectFrom) {
+    if (normalizePath(input.createProjectFrom) !== normalizePath(snapshot.directory)) {
+      throw new Error("The session directory changed. Refresh the session list before importing.");
+    }
+    const projects = await loadImportProjects(bb, input.hostId);
+    const match = matchImportProject(snapshot.directory, projects);
+    if (match.kind === "ambiguous") throw new Error("Multiple projects match this directory. Choose an existing project.");
+    if (match.kind === "match") projectId = match.projectId;
+    else {
+      const path = snapshot.directory;
+      const pathApi = /^[a-zA-Z]:[\\/]|^\\\\/.test(path) ? win32 : posix;
+      const name = pathApi.basename(pathApi.normalize(path)) || path;
+      // BB's local-path project creation is idempotent for a host and path.
+      projectId = (await bb.sdk.projects.create({ name, source: { type: "local_path", hostId: input.hostId, path } })).id;
+    }
+  }
   if (!projectId) throw new Error("Select an existing project.");
   await bb.sdk.projects.get({ projectId });
   const decision = resolveImportEnvironment({
     hostId: input.hostId, currentProjectId: projectId, directory: snapshot.directory,
   });
-  const lastAttempt = await bb.storage.kv.get<ImportAttempt>(markerKey);
-  if (lastAttempt && Date.now() - lastAttempt.startedAt < IMPORT_SETTLEMENT_MS) {
-    throw new Error("The previous import may still be starting. Try opening the session again shortly.");
-  }
   const metadata = {
     token: randomUUID(), hostId: input.hostId, sessionId: input.sessionId,
   };

@@ -356,6 +356,7 @@ export const rpcContract = defineRpcContract({
               blocked: z.boolean(),
               blockReason: z.string().nullable(),
               alreadyImported: z.boolean(),
+              restoreState: z.enum(["pending", "failed"]).optional(),
             })
             .strict(),
         ),
@@ -376,10 +377,11 @@ export const rpcContract = defineRpcContract({
     input: z
       .object({
         projectId: z.string().min(1).optional(),
+        createProjectFrom: z.string().min(1).optional(),
         hostId: z.string().min(1),
         sessionId: z.string().min(1),
       })
-      .strict(),
+      .strict().refine((value) => !(value.projectId && value.createProjectFrom), "Choose an existing project or create one, not both"),
     output: z.object({ threadId: z.string() }).strict(),
   },
   undo: {

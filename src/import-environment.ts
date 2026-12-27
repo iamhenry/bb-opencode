@@ -13,15 +13,15 @@ export interface ImportEnvironmentDecision {
 }
 
 export function normalizePath(path: string): string {
-  return path.replace(/\/+$/, "") || "/";
+  const windows = /^[a-zA-Z]:[\\/]|^\\\\/.test(path);
+  const normalized = windows ? path.replace(/\\/g, "/").toLowerCase() : path;
+  return normalized.replace(/\/+$/, "") || "/";
 }
 
 /** Projects passed here must contain only paths on the selected host. */
-export function suggestImportProject(
-  directory: string,
-  projects: readonly ImportProject[],
-): string | null {
-  if (!directory.trim()) return null;
+export function matchImportProject(directory: string, projects: readonly ImportProject[]):
+  | { kind: "none" } | { kind: "ambiguous" } | { kind: "match"; projectId: string } {
+  if (!directory.trim()) return { kind: "none" };
   const target = normalizePath(directory);
   let best = -1;
   const matches = new Set<string>();
@@ -38,7 +38,9 @@ export function suggestImportProject(
       if (root.length === best) matches.add(project.id);
     }
   }
-  return matches.size === 1 ? matches.values().next().value ?? null : null;
+  if (matches.size === 0) return { kind: "none" };
+  if (matches.size > 1) return { kind: "ambiguous" };
+  return { kind: "match", projectId: matches.values().next().value! };
 }
 
 /** The chosen project is authoritative; always retain the session directory. */

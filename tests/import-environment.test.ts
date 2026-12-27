@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { resolveImportEnvironment, suggestImportProject } from "../src/import-environment.js";
+import { matchImportProject, resolveImportEnvironment } from "../src/import-environment.js";
 
 const projects = [
   { id: "root", paths: ["/work/app"] },
@@ -9,14 +9,15 @@ const projects = [
 
 describe("import project selection", () => {
   it("suggests the deepest directory with a path boundary", () => {
-    expect(suggestImportProject("/work/app/pkg/src", projects)).toBe("nested");
-    expect(suggestImportProject("/work/app-other", projects)).toBeNull();
-    expect(suggestImportProject("/work/app/", projects)).toBe("root");
+    expect(matchImportProject("/work/app/pkg/src", projects)).toEqual({ kind: "match", projectId: "nested" });
+    expect(matchImportProject("/work/app-other", projects)).toEqual({ kind: "none" });
+    expect(matchImportProject("/work/app/", projects)).toEqual({ kind: "match", projectId: "root" });
   });
 
   it("requires a choice for ties and absent matches", () => {
-    expect(suggestImportProject("/work/app", [...projects, { id: "other", paths: ["/work/app/"] }])).toBeNull();
-    expect(suggestImportProject("/other", projects)).toBeNull();
+    expect(matchImportProject("/other", projects)).toEqual({ kind: "none" });
+    expect(matchImportProject("/work/app", [...projects, { id: "other", paths: ["/work/app/"] }])).toEqual({ kind: "ambiguous" });
+    expect(matchImportProject("C:\\Work\\App\\sub", [{ id: "win", paths: ["c:/work/app/"] }])).toEqual({ kind: "match", projectId: "win" });
   });
 
   it("honors the chosen project and original directory", () => {

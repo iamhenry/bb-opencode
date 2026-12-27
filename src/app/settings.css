@@ -74,6 +74,14 @@
   color: var(--destructive, #dc2626);
 }
 
+.oc-import__selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block: 0.75rem 0.5rem;
+}
+
 .oc-import__list {
   max-block-size: 40vh;
   max-block-size: 40svh;
@@ -103,10 +111,20 @@
 
 .oc-import__actions {
   display: grid;
+  min-inline-size: 0;
   gap: 0.75rem;
   margin-block-start: 0.75rem;
   padding-block-start: 0.75rem;
   border-block-start: 1px solid color-mix(in srgb, var(--foreground, currentColor) 12%, transparent);
+}
+
+.oc-import__actions :is(.oc-settings__field, div, details, summary) {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.oc-import__actions .oc-settings__field select {
+  min-inline-size: 0;
 }
 
 .oc-import__actions p {
