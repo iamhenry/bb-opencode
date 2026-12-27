@@ -116,12 +116,14 @@ export async function handleLogs(limit = 80): Promise<{ lines: string[] }> {
 export async function handleListSessions(
   dataDir: string,
   parentSessionId?: string,
+  requireAvailable = false,
 ) {
   let attached;
   if (parentSessionId) {
     try {
       attached = await attachOrSpawn({ dataDir, spawn: false });
-    } catch {
+    } catch (error) {
+      if (requireAvailable) throw new Error(`OpenCode is unavailable. Start the OpenCode service and retry: ${error instanceof Error ? error.message : String(error)}`);
       return { sessions: [] };
     }
   } else {

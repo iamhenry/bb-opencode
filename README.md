@@ -45,7 +45,7 @@ Pick **OpenCode** and use it like Claude-in-BB.
 - Task / `@subagent` work is a nested card on the **parent**. Child thinking and prose stay off the parent. Open a Task child as its own thread when you choose; it is not auto-created.
 
 **Import**
-- On bb 0.52 or later, go to **Settings → OpenCode → Import OpenCode sessions**. Select one session. bb suggests an existing project from its original directory, or lets you pick one. Import restores history without sending a prompt; opening an imported session returns to its existing thread. Running sessions and sessions with missing directories cannot be newly imported. Importing a parent does not pull in its children.
+- On bb 0.52 or later, go to **Settings → OpenCode → Import OpenCode sessions**. The list shows only root sessions. Select one session. bb suggests an existing project from its original directory, or lets you pick one. Import restores history without sending a prompt; opening an imported session returns to its existing thread. Running sessions and sessions with missing directories cannot be newly imported. To open a child separately, choose **OpenCode Tasks** in the parent thread’s side-panel launcher.
 - Imported attachments appear as file references where possible. Inline attachment data stays in the original OpenCode session.
 
 **Auth and health**

@@ -81,6 +81,7 @@ export const hostContract = defineRpcContract({
   listSessions: {
     input: z.object({
       parentSessionId: z.string().min(1).optional(),
+      requireAvailable: z.boolean().optional(),
     }).strict(),
     output: z.object({
       sessions: z.array(
@@ -346,7 +347,6 @@ export const rpcContract = defineRpcContract({
               title: z.string().nullable(),
               directory: z.string().nullable(),
               parentID: z.string().nullable(),
-              parentProjectId: z.string().nullable(),
               blocked: z.boolean(),
               blockReason: z.string().nullable(),
               alreadyImported: z.boolean(),
@@ -445,7 +445,8 @@ export const rpcContract = defineRpcContract({
   openTaskChild: {
     input: z
       .object({
-        projectId: z.string().min(1),
+        // Legacy callers may send this; the parent thread's project is authoritative.
+        projectId: z.string().min(1).optional(),
         parentThreadId: z.string().min(1),
         sessionId: z.string().min(1),
       })

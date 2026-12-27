@@ -72,6 +72,7 @@ export default experimental_defineHostEntry({
       return handleListSessions(
         context.experimental_paths.dataDir,
         input.parentSessionId,
+        input.requireAvailable,
       );
     },
     async sessionSnapshot(input, context) {

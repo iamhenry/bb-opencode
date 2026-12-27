@@ -51,4 +51,10 @@ describe("import session discovery", () => {
     await expect(handleListSessions("/data", "parent")).resolves.toEqual({ sessions: [] });
     expect(mocks.attach).toHaveBeenCalledWith({ dataDir: "/data", spawn: false });
   });
+
+  it("reports a stopped service for explicit historical discovery without starting it", async () => {
+    mocks.attach.mockRejectedValue(new Error("not running"));
+    await expect(handleListSessions("/data", "parent", true)).rejects.toThrow("Start the OpenCode service and retry");
+    expect(mocks.attach).toHaveBeenCalledWith({ dataDir: "/data", spawn: false });
+  });
 });

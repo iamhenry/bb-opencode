@@ -7,8 +7,6 @@ type ImportSession = {
   id: string;
   title: string | null;
   directory: string | null;
-  parentID: string | null;
-  parentProjectId: string | null;
   blocked: boolean;
   blockReason: string | null;
   alreadyImported: boolean;
@@ -29,7 +27,7 @@ export function ImportControl() {
   const [error, setError] = useState<string | null>(null);
   const selectedSessions = sessions.filter((row) => selected[row.id] && !row.blocked);
   const session = selectedSessions[0];
-  const chosenProjectId = session?.parentProjectId ?? projectOverride ??
+  const chosenProjectId = projectOverride ??
     (session?.directory ? suggestImportProject(session.directory, projects) : null) ?? "";
 
   async function load() {
@@ -111,7 +109,7 @@ export function ImportControl() {
                     }}
                   />
                   <span>
-                    {row.title ?? row.id}{row.parentID ? " (child)" : ""}{row.alreadyImported ? " — Already imported" : ""}
+                    {row.title ?? row.id}{row.alreadyImported ? " — Already imported" : ""}
                     {row.blockReason ? ` — ${row.blockReason}` : ""}
                   </span>
                 </label>
@@ -125,7 +123,7 @@ export function ImportControl() {
                 <select
                   value={chosenProjectId}
                   onChange={(event) => setProjectOverride(event.target.value)}
-                  disabled={busy || Boolean(session.parentProjectId)}
+                  disabled={busy}
                 >
                   <option value="">Choose a project</option>
                   {projects.map((project) => (
