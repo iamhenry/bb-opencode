@@ -96,7 +96,7 @@ const stamps = createAgentStampStore();
 const nextAdopts = createNextAdoptStore();
 const nextAgents = createNextAgentStore();
 const seenThreadIds = new Set<string>();
-const importInFlight = new Map<string, Promise<{ threadId: string }>>();
+const importInFlight = new Map<string, Promise<{ threadId: string; created: boolean }>>();
 
 // These fields are in bb 0.52's plugin SDK. The dependency is pinned to 0.4.16.
 type ImportRuntime = {
@@ -208,7 +208,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
       const stamped = peekAgent(stamps, ctx.threadId);
       const next =
-        stamped || adopt || !isNewThread
+        imported || stamped || adopt || !isNewThread
           ? undefined
           : takeNextAgent(nextAgents, ctx.projectId);
       const agent = resolvePromptAgent({
@@ -523,7 +523,7 @@ export default async function plugin(bb: BbPluginApi) {
       return {
         hostId,
         projects,
-        sessions: listed.sessions.map((session) => {
+        sessions: listed.sessions.filter((session) => !session.parentID).map((session) => {
           const classified = classifyImportRow({
             id: session.id,
             directory: session.directory,
@@ -535,9 +535,7 @@ export default async function plugin(bb: BbPluginApi) {
             title: session.title,
             directory: session.directory,
             parentID: session.parentID,
-            parentProjectId: session.parentID
-              ? importedThreads.get(session.parentID)?.thread.projectId ?? null
-              : null,
+            parentProjectId: null,
             blocked: classified.blocked,
             blockReason: classified.blockReason,
             alreadyImported: classified.alreadyImported,
@@ -562,16 +560,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async openImported(input) {
       if (!importRuntime.experimental_hooks) throw new Error("OpenCode import requires bb 0.52 or later.");
-      const key = importKey(input.hostId, input.sessionId);
-      const active = importInFlight.get(key);
-      if (active) return active;
-      const operation = openImportedOnce(bb, host, input);
-      importInFlight.set(key, operation);
-      try {
-        return await operation;
-      } finally {
-        importInFlight.delete(key);
-      }
+      const { threadId } = await openImported(bb, host, input);
+      return { threadId };
     },
     async summarize({ threadId }) {
       try {
@@ -607,7 +597,7 @@ export default async function plugin(bb: BbPluginApi) {
       return listTaskChildren(bb, host, threadId);
     },
     async openTaskChild(input) {
-      return openTaskChildThread(bb, host, input);
+      return openTaskChildThread(bb, host, input, Boolean(importRuntime.experimental_hooks));
     },
     async listCommands({ directory }) {
       const hostId = await firstHostId(bb);
@@ -1218,31 +1208,91 @@ async function reopenImport(bb: BbPluginApi, threadId: string, metadata: ImportM
   await bb.sdk.threads.send({ threadId, mode: "queue-if-active", input: importBootstrapInput });
 }
 
+async function openImported(
+  bb: BbPluginApi,
+  host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
+  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+): Promise<{ threadId: string; created: boolean }> {
+  const key = importKey(input.hostId, input.sessionId);
+  const active = importInFlight.get(key);
+  if (active) return { ...(await active), created: false };
+  const operation = openImportedOnce(bb, host, input);
+  importInFlight.set(key, operation);
+  try {
+    return await operation;
+  } finally {
+    importInFlight.delete(key);
+  }
+}
+
 async function openImportedOnce(
   bb: BbPluginApi,
   host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
-  input: { projectId?: string; hostId: string; sessionId: string },
-): Promise<{ threadId: string }> {
+  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+): Promise<{ threadId: string; created: boolean }> {
   const hosts = await bb.sdk.hosts.list();
   if (!hosts.some((entry) => entry.id === input.hostId)) throw new Error("Selected host is not enrolled");
+  return withImportClaim(bb, input.hostId, input.sessionId, () => restoreImportedThread(bb, host, input));
+}
+
+async function withImportClaim<T>(
+  bb: BbPluginApi,
+  hostId: string,
+  sessionId: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  const db = bb.storage.database();
+  db.exec(`CREATE TABLE IF NOT EXISTS import_claims (
+    host_id TEXT NOT NULL, session_id TEXT NOT NULL, token TEXT NOT NULL,
+    started_at INTEGER NOT NULL, PRIMARY KEY (host_id, session_id)
+  )`);
+  const token = randomUUID();
+  const claim = db.prepare(`INSERT INTO import_claims (host_id, session_id, token, started_at) VALUES (?, ?, ?, ?)
+    ON CONFLICT(host_id, session_id) DO UPDATE SET token = excluded.token, started_at = excluded.started_at
+    WHERE import_claims.started_at < ?`);
+  const deadline = Date.now() + 10_000;
+  do {
+    const now = Date.now();
+    if (claim.run(hostId, sessionId, token, now, now - IMPORT_SETTLEMENT_MS).changes) {
+      try {
+        return await run();
+      } finally {
+        db.prepare("DELETE FROM import_claims WHERE host_id = ? AND session_id = ? AND token = ?")
+          .run(hostId, sessionId, token);
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  } while (Date.now() < deadline);
+  throw new Error("The previous import may still be starting. Try opening the session again shortly.");
+}
+
+async function restoreImportedThread(
+  bb: BbPluginApi,
+  host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
+  input: { projectId?: string; hostId: string; sessionId: string; parentThreadId?: string },
+): Promise<{ threadId: string; created: boolean }> {
   const identities = await importThreadIdentities(bb, input.hostId);
   const existing = identities.get(input.sessionId);
   if (existing?.thread.id) {
     if (existing.metadata) await reopenImport(bb, existing.thread.id, existing.metadata);
-    return { threadId: existing.thread.id };
+    return { threadId: existing.thread.id, created: false };
   }
   const snapshot = await host.call("sessionSnapshot", {
     sessionId: input.sessionId,
     requireIdleDirectory: true,
   }, { hostId: input.hostId }) as SessionSnapshot;
   if (!snapshot.directory?.trim()) throw new Error("OpenCode session has no directory; cannot import it");
-  const parent = snapshot.parentID ? identities.get(snapshot.parentID)?.thread : undefined;
+  let parent = snapshot.parentID ? identities.get(snapshot.parentID)?.thread : undefined;
+  if (input.parentThreadId) {
+    parent = fullThreadFields(await bb.sdk.threads.get({ threadId: input.parentThreadId }));
+    const parentSessionId = await resolveSessionId(bb, input.parentThreadId, parent.providerThreadId);
+    if (!parentSessionId || snapshot.parentID !== parentSessionId) throw new Error("OpenCode session is not a child of this thread");
+  }
   const projectId = parent?.projectId ?? input.projectId;
   if (!projectId) throw new Error("Select an existing project.");
-  const project = await bb.sdk.projects.get({ projectId });
+  await bb.sdk.projects.get({ projectId });
   const decision = resolveImportEnvironment({
     hostId: input.hostId, currentProjectId: projectId, directory: snapshot.directory,
-    projects: [{ id: project.id, paths: [] }],
   });
   const markerKey = importKey(input.hostId, input.sessionId);
   const lastAttempt = await bb.storage.kv.get<ImportAttempt>(markerKey);
@@ -1280,7 +1330,7 @@ async function openImportedOnce(
       projectId: input.projectId, hostId: input.hostId, opencodeSessionId: input.sessionId,
     })).catch((error) => bb.log.warn(`OpenCode pending import cleanup failed: ${String(error)}`));
   }
-  return { threadId: thread.id };
+  return { threadId: thread.id, created: true };
 }
 
 function importedSessionIds(threads: unknown[]): Set<string> {
@@ -1433,21 +1483,18 @@ async function listTaskChildren(
 ) {
   const parent = fullThreadFields(await bb.sdk.threads.get({ threadId }));
   if (parent.providerId !== PROVIDER_ID) return { children: [] };
-  const hostId = await resolveHostId(bb, parent.environmentId);
+  const hostId = await resolveThreadHostId(bb, parent.environmentId);
   const parentSessionId = await resolveSessionId(
     bb,
     threadId,
     parent.providerThreadId,
   );
   if (!hostId || !parentSessionId) return { children: [] };
-  const listed = (await host.call("listSessions", {}, { hostId })) as ListedSessions;
-  const threads = await listProjectThreads(bb);
+  const listed = (await host.call("listSessions", { parentSessionId }, { hostId })) as ListedSessions;
+  const identities = await importThreadIdentities(bb, hostId);
   const threadBySession = new Map<string, string>();
-  for (const thread of threads) {
-    const fields = fullThreadFields(thread);
-    if (fields.providerId === PROVIDER_ID && fields.providerThreadId && fields.id) {
-      threadBySession.set(fields.providerThreadId, fields.id);
-    }
+  for (const [sessionId, identity] of identities) {
+    if (identity.thread.id) threadBySession.set(sessionId, identity.thread.id);
   }
   return {
     children: listed.sessions
@@ -1468,35 +1515,30 @@ async function listTaskChildren(
 async function openTaskChildThread(
   bb: BbPluginApi,
   host: ReturnType<BbPluginApi["hosts"]["experimental_client"]>,
-  input: { projectId: string; parentThreadId: string; sessionId: string },
+  input: { projectId?: string; parentThreadId: string; sessionId: string },
+  supportsImport: boolean,
 ): Promise<{ threadId: string | null; created: boolean; error: string | null }> {
   try {
     const parent = fullThreadFields(
       await bb.sdk.threads.get({ threadId: input.parentThreadId }),
     );
-    if (parent.providerId !== PROVIDER_ID) {
+    if (parent.providerId !== PROVIDER_ID || !parent.projectId) {
       return { threadId: null, created: false, error: "Not an OpenCode thread" };
     }
-    const hostId = await resolveHostId(bb, parent.environmentId);
+    const hostId = await resolveThreadHostId(bb, parent.environmentId);
     if (!hostId) {
       return { threadId: null, created: false, error: "No enrolled host" };
     }
-    const threads = await listProjectThreads(bb);
-    const existing = threads
-      .map((thread) => fullThreadFields(thread))
-      .find(
-        (thread) =>
-          thread.providerId === PROVIDER_ID &&
-          thread.providerThreadId === input.sessionId &&
-          thread.id,
-      );
-    if (existing?.id) {
-      return { threadId: existing.id, created: false, error: null };
-    }
-    const listed = (await host.call("listSessions", {}, { hostId })) as ListedSessions;
-    const row = listed.sessions.find((session) => session.id === input.sessionId);
+    const parentSessionId = await resolveSessionId(bb, input.parentThreadId, parent.providerThreadId);
+    if (!parentSessionId) throw new Error("Parent thread is not bound to an OpenCode session");
+    const listed = (await host.call("listSessions", { parentSessionId }, { hostId })) as ListedSessions;
+    const row = listed.sessions.find((session) => session.id === input.sessionId && session.parentID === parentSessionId);
     if (!row) {
       return { threadId: null, created: false, error: "Unknown OpenCode session" };
+    }
+    const existing = (await importThreadIdentities(bb, hostId)).get(input.sessionId);
+    if (row.running && existing?.thread.id) {
+      return { threadId: existing.thread.id, created: false, error: null };
     }
     if (row.running) {
       return {
@@ -1505,13 +1547,20 @@ async function openTaskChildThread(
         error: "Cannot open a running OpenCode session",
       };
     }
+    if (supportsImport) {
+      const result = await openImported(bb, host, {
+        projectId: parent.projectId, parentThreadId: input.parentThreadId, hostId, sessionId: input.sessionId,
+      });
+      return { ...result, error: null };
+    }
+    if (existing?.thread.id) return { threadId: existing.thread.id, created: false, error: null };
     const snapshot = (await host.call(
       "sessionSnapshot",
       { sessionId: input.sessionId },
       { hostId },
     )) as SessionSnapshot;
     const threadId = await spawnBoundTaskChild(bb, {
-      projectId: input.projectId,
+      projectId: parent.projectId,
       hostId,
       parentThreadId: input.parentThreadId,
       environmentId: parent.environmentId,
@@ -1531,6 +1580,14 @@ async function openTaskChildThread(
       error: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+async function resolveThreadHostId(bb: BbPluginApi, environmentId: string | null): Promise<string | undefined> {
+  if (!environmentId) return undefined;
+  const environment = await bb.sdk.environments.get({ environmentId });
+  const hostId = environment.hostId;
+  if (!hostId) return undefined;
+  return (await bb.sdk.hosts.list()).some((host) => host.id === hostId) ? hostId : undefined;
 }
 
 async function resolveHostId(

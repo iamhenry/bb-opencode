@@ -46,12 +46,9 @@ export function resolveImportEnvironment(args: {
   directory: string;
   hostId: string;
   currentProjectId: string;
-  projects: readonly ImportProject[];
 }): ImportEnvironmentDecision {
   if (!args.directory.trim()) throw new Error("OpenCode session has no directory");
-  if (!args.projects.some((project) => project.id === args.currentProjectId)) {
-    throw new Error("Select an existing project");
-  }
+  if (!args.currentProjectId.trim()) throw new Error("Select an existing project");
   return {
     projectId: args.currentProjectId,
     environment: {

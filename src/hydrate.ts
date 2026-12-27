@@ -127,16 +127,19 @@ export function completedTurnBoundary(
   };
 }
 
-function userText(message: HydrateMessage): string {
+function rawUserText(message: HydrateMessage): string {
   return message.parts
     .filter((part) => part.type === "text" && part.text)
     .map((part) => part.text ?? "")
-    .join("")
-    .trim();
+    .join("");
 }
 
-function userInput(message: HydrateMessage): string {
-  const attachments = message.parts.filter((part) => part.type === "file").map((part) => {
+function userText(message: HydrateMessage): string {
+  return rawUserText(message).trim();
+}
+
+function userAttachments(message: HydrateMessage): string[] {
+  return message.parts.filter((part) => part.type === "file").map((part) => {
     const name = (part.filename || "Attachment").replace(/[\r\n]/g, " ").replace(/[\\[\]]/g, "\\$&");
     if (!part.url) return `Attachment: ${name}`;
     try {
@@ -147,7 +150,6 @@ function userInput(message: HydrateMessage): string {
     } catch { /* not a portable link */ }
     return `Attachment: ${name} (retained in OpenCode)`;
   });
-  return [userText(message), ...attachments].filter(Boolean).join("\n\n");
 }
 
 export function firstUserText(messages: readonly HydrateMessage[]): string | undefined {
@@ -184,11 +186,13 @@ export function hydrateDeltas(args: {
       closeTurn();
       const originalText = userText(message);
       const seeded = firstUser && !!seed && stripSubagentPrefix(originalText) === seed;
-      const text = userInput(message);
-      const replayText = seeded ? text.slice(originalText.length).trim() : text;
+      const attachments = userAttachments(message);
+      const rawText = rawUserText(message);
+      const replayText = [!seeded ? rawText : "", ...attachments]
+        .filter(Boolean).join("\n\n");
       firstUser = false;
       if (args.skipUserInput) {
-        if (text) {
+        if (rawText || attachments.length) {
           if (!turnOpen) {
             deltas.push({ kind: "turn.open" });
             turnOpen = true;

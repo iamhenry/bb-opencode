@@ -108,6 +108,7 @@ import {
 import { attachOrSpawn, isAbortTimeout, stopManagedPluginActivation } from "./process.js";
 import { randomUUID } from "node:crypto";
 import { buildPrompt } from "./prompt-builder.js";
+import { parsePromptParams } from "./prompt-schema-compat.js";
 import { formatSkillAppendix, type SkillConfigureRoot } from "./skill-appendix.js";
 import {
   firstTextPart,
@@ -2900,7 +2901,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
   },
 
   [BRIDGE_REQUEST_METHODS.threadStart]: (id, params) => {
-    const parsed = threadStartParamsSchema.safeParse(params);
+    const parsed = parsePromptParams(threadStartParamsSchema, params);
     if (!parsed.success) {
       respondError(
         id,
@@ -3123,7 +3124,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
   },
 
   [BRIDGE_REQUEST_METHODS.turnStart]: (id, params) => {
-    const parsed = turnStartParamsSchema.safeParse(params);
+    const parsed = parsePromptParams(turnStartParamsSchema, params);
     if (!parsed.success) {
       respondError(
         id,
@@ -3222,7 +3223,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
   },
 
   [BRIDGE_REQUEST_METHODS.turnSteer]: (id, params) => {
-    const parsed = turnSteerParamsSchema.safeParse(params);
+    const parsed = parsePromptParams(turnSteerParamsSchema, params);
     if (!parsed.success) {
       respondError(
         id,

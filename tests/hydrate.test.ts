@@ -2,6 +2,7 @@ import { describe, expect, it } from "vitest";
 import {
   assistantsAfterLastUser,
   filterMessagesByRevertPoint,
+  firstUserText,
   hydrateDeltas,
   lastAgent,
   lastAssistantSettled,
@@ -12,6 +13,38 @@ import {
 } from "../src/hydrate.js";
 
 describe("hydrate", () => {
+  it("preserves text whitespace in replay while retaining trimmed titles", () => {
+    const messages = [{ info: { role: "user" }, parts: [
+      { type: "text", text: "  first\n" },
+      { type: "text", text: " second  \n" },
+    ] }];
+    expect(firstUserText(messages)).toBe("first\n second");
+    for (const skipUserInput of [false, true]) {
+      expect(hydrateDeltas({ sessionId: "s", messages, skipUserInput })).toContainEqual({
+        kind: "input.provider", text: "  first\n second  \n",
+      });
+    }
+  });
+
+  it("matches trimmed Task seeds without dropping attachments or later prompts", () => {
+    const messages = [
+      { info: { id: "u1", role: "user" }, parts: [
+        { type: "text", text: "  You are a subagent spawned by another session.\nDo X  \n" },
+        { type: "file", filename: "image.png", url: "data:image/png;base64,private" },
+      ] },
+      { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: " Do X " }] },
+    ];
+    for (const skipUserInput of [false, true]) {
+      const inputs = hydrateDeltas({ sessionId: "s", messages, skipUserInput, seededPrompt: "Do X" })
+        .filter((delta) => delta.kind === "input.provider");
+      expect(inputs).toEqual([
+        { kind: "input.provider", text: "Attachment: image.png (retained in OpenCode)" },
+        { kind: "input.provider", text: " Do X " },
+      ]);
+      expect(JSON.stringify(inputs)).not.toContain("base64,private");
+    }
+  });
+
   it("keeps attachment-only user turns and file names in replayed history", () => {
     const deltas = hydrateDeltas({
       sessionId: "s",

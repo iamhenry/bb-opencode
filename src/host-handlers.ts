@@ -118,10 +118,14 @@ export async function handleListSessions(
   parentSessionId?: string,
 ) {
   let attached;
-  try {
-    attached = await attachOrSpawn({ dataDir, spawn: false });
-  } catch {
-    return { sessions: [] };
+  if (parentSessionId) {
+    try {
+      attached = await attachOrSpawn({ dataDir, spawn: false });
+    } catch {
+      return { sessions: [] };
+    }
+  } else {
+    attached = await attachOrSpawn({ dataDir });
   }
   const client = acquire(attached.url);
   let directory: string | undefined;

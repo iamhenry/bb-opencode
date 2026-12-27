@@ -20,14 +20,14 @@ describe("import project selection", () => {
   });
 
   it("honors the chosen project and original directory", () => {
-    expect(resolveImportEnvironment({ directory: "/work/app/pkg/", hostId: "h", currentProjectId: "personal", projects })).toEqual({
+    expect(resolveImportEnvironment({ directory: "/work/app/pkg/", hostId: "h", currentProjectId: "personal" })).toEqual({
       projectId: "personal",
       environment: { type: "host", hostId: "h", workspace: { type: "unmanaged", path: "/work/app/pkg/" } },
     });
   });
 
-  it("rejects missing directories and unknown projects", () => {
-    expect(() => resolveImportEnvironment({ directory: "", hostId: "h", currentProjectId: "root", projects })).toThrow(/directory/);
-    expect(() => resolveImportEnvironment({ directory: "/work/app", hostId: "h", currentProjectId: "unknown", projects })).toThrow(/existing project/);
+  it("rejects missing directories and project selections", () => {
+    expect(() => resolveImportEnvironment({ directory: "", hostId: "h", currentProjectId: "root" })).toThrow(/directory/);
+    expect(() => resolveImportEnvironment({ directory: "/work/app", hostId: "h", currentProjectId: "" })).toThrow(/existing project/);
   });
 });

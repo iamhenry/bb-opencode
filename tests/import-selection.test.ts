@@ -1,74 +1,54 @@
-import { describe, expect, it } from "vitest";
-import {
-  clearSelection,
-  selectAllEligible,
-  type ImportSelectionRow,
-} from "../src/import-selection.js";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const rows: ImportSelectionRow[] = [
-  { id: "parent", blocked: false },
-  { id: "child", blocked: false },
-  { id: "running", blocked: true },
-  { id: "missing", blocked: true },
-];
+const mocks = vi.hoisted(() => ({
+  attach: vi.fn(),
+  list: vi.fn(),
+  children: vi.fn(),
+  get: vi.fn(),
+}));
 
-describe("import bulk selection", () => {
-  it("selects every eligible row", () => {
-    const next = selectAllEligible(rows, {});
-    expect(next.parent).toBe(true);
-    expect(next.child).toBe(true);
+vi.mock("../src/process.js", async (original) => ({
+  ...await original<typeof import("../src/process.js")>(),
+  attachOrSpawn: mocks.attach,
+  activeSessionIds: vi.fn().mockResolvedValue(new Set()),
+}));
+vi.mock("../src/client.js", async (original) => ({
+  ...await original<typeof import("../src/client.js")>(),
+  createSdkClient: () => ({
+    listSessions: mocks.list,
+    sessionChildren: mocks.children,
+    getSession: mocks.get,
+  }),
+}));
+vi.mock("../src/task-live.js", () => ({ listLiveTaskChildren: () => [] }));
+
+import { evictClientsForTests, handleListSessions } from "../src/host-handlers.js";
+
+describe("import session discovery", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    evictClientsForTests();
+    mocks.attach.mockResolvedValue({ url: "http://fake-opencode" });
+    mocks.list.mockResolvedValue([{ id: "root" }]);
+    mocks.children.mockResolvedValue([]);
+    mocks.get.mockResolvedValue({ directory: "/project" });
   });
 
-  it("leaves blocked entries exactly as they were", () => {
-    const next = selectAllEligible(rows, { running: false, missing: false });
-    expect(next).toEqual({
-      parent: true,
-      child: true,
-      running: false,
-      missing: false,
-    });
+  it("starts the canonical service and requests complete import listing", async () => {
+    const result = await handleListSessions("/data");
+    expect(mocks.attach).toHaveBeenCalledWith({ dataDir: "/data" });
+    expect(mocks.list).toHaveBeenCalledWith({ forImport: true });
+    expect(result.sessions.map((session) => session.id)).toEqual(["root"]);
   });
 
-  it("does not select blocked rows that were never in the map", () => {
-    const next = selectAllEligible(rows, {});
-    expect(next.running).toBeUndefined();
-    expect(next.missing).toBeUndefined();
+  it("surfaces global discovery failures", async () => {
+    mocks.attach.mockRejectedValue(new Error("service failed"));
+    await expect(handleListSessions("/data")).rejects.toThrow("service failed");
   });
 
-  it("clears every row", () => {
-    expect(clearSelection(rows)).toEqual({
-      parent: false,
-      child: false,
-      running: false,
-      missing: false,
-    });
-  });
-
-  it("returns new objects instead of mutating the current selection", () => {
-    const current = { parent: false, child: false };
-    const all = selectAllEligible(rows, current);
-    expect(all).not.toBe(current);
-    expect(current).toEqual({ parent: false, child: false });
-    expect(clearSelection(rows)).not.toBe(all);
-  });
-
-  it("round-trips the load default through select all then select none", () => {
-    // Mirrors load(): idle children pre-checked when present, else parents.
-    const listed = [
-      { id: "p", parentID: null, blocked: false },
-      { id: "c", parentID: "p", blocked: false },
-      { id: "r", parentID: null, blocked: true },
-    ];
-    const idleChildren = listed.filter((s) => !s.blocked && s.parentID);
-    const initial: Record<string, boolean> = {};
-    for (const s of listed) {
-      initial[s.id] = idleChildren.length
-        ? !s.blocked && Boolean(s.parentID)
-        : !s.blocked && !s.parentID;
-    }
-    expect(initial).toEqual({ p: false, c: true, r: false });
-    const all = selectAllEligible(listed, initial);
-    expect(all).toEqual({ p: true, c: true, r: false });
-    expect(clearSelection(listed)).toEqual({ p: false, c: false, r: false });
+  it("keeps parent discovery attach-only and tolerates a stopped service", async () => {
+    mocks.attach.mockRejectedValue(new Error("not running"));
+    await expect(handleListSessions("/data", "parent")).resolves.toEqual({ sessions: [] });
+    expect(mocks.attach).toHaveBeenCalledWith({ dataDir: "/data", spawn: false });
   });
 });

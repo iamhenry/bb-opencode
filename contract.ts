@@ -445,7 +445,7 @@ export const rpcContract = defineRpcContract({
   openTaskChild: {
     input: z
       .object({
-        projectId: z.string().min(1),
+        projectId: z.string().min(1).optional(),
         parentThreadId: z.string().min(1),
         sessionId: z.string().min(1),
       })
