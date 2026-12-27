@@ -41,6 +41,12 @@ describe("compact request detection", () => {
     );
   });
 
+  it("does not treat a $compact skill as builtin compaction", () => {
+    expect(isCompactRequest([{ type: "text", text: "$compact", mentions: [{
+      resource: { kind: "command", name: "compact", origin: "builtin", trigger: "$", source: "skill" },
+    }] }])).toBe(false);
+  });
+
   it("does not treat attachments as compact", () => {
     expect(
       isCompactRequest([
