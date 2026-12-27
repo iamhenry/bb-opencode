@@ -12,6 +12,20 @@ import {
 } from "../src/hydrate.js";
 
 describe("hydrate", () => {
+  it("keeps attachment-only user turns and file names in replayed history", () => {
+    const deltas = hydrateDeltas({
+      sessionId: "s",
+      messages: [{ info: { id: "u1", role: "user" }, parts: [
+        { type: "file", filename: "report.pdf", url: "file:///tmp/report.pdf" },
+        { type: "file", filename: "image.png", url: "data:image/png;base64,private" },
+      ] }],
+    });
+    expect(deltas).toContainEqual({
+      kind: "input.provider",
+      text: "Attachment: [report.pdf](<file:///tmp/report.pdf>)\n\nAttachment: image.png (retained in OpenCode)",
+    });
+  });
+
   it("does not echo a Task child's spawn prompt, but keeps later user turns", () => {
     const messages = [
       {
@@ -61,6 +75,10 @@ describe("hydrate", () => {
     expect(
       deltas.filter((delta) => delta.kind === "input.provider"),
     ).toHaveLength(1);
+    const textDelta = deltas.find((delta) => delta.kind === "item.textDelta");
+    const textClose = deltas.find((delta) => delta.kind === "item.close");
+    expect(textDelta).toBeDefined();
+    expect(textClose).toMatchObject({ key: textDelta && "key" in textDelta ? textDelta.key : null });
     const skipped = hydrateDeltas({
       sessionId: "s",
       skipUserInput: true,

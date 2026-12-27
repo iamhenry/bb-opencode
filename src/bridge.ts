@@ -19,6 +19,7 @@ import {
   turnSteerParamsSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
+import { IMPORT_COMPLETION, isImportInput } from "./import-input.js";
 import { createSdkClient, type OpenCodeClient, type OpenCodeSession } from "./client.js";
 import { debugLog, recentDebugLog, resetDebugLogForTests } from "./debug-log.js";
 import { OrderedEventPump } from "./event-pump.js";
@@ -200,6 +201,7 @@ interface BoundSession {
   sessionId: string;
   cwd: string;
   bindOnly?: boolean;
+  importOnly?: boolean;
   /** Task child prompt BB shows as the spawn bubble; hydrate must not echo it. */
   seededPrompt?: string;
   permissionMode?: string;
@@ -1472,7 +1474,8 @@ async function replayHydrate(
   const bound = sessions.get(threadId);
   // Task child threads are spawned with the first prompt as their BB bubble;
   // parentID keeps that true after a plugin restart lost the in-memory seed.
-  if (bound && !bound.seededPrompt && (options?.skipUserInput || session.parentID)) {
+  if (bound && !bound.seededPrompt && !bound.importOnly &&
+      (options?.skipUserInput || session.parentID)) {
     bound.seededPrompt = stripSubagentPrefix(firstUserText(complete.messages) ?? "") || undefined;
   }
   emitDeltas(threadId, [
@@ -2925,6 +2928,15 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
           typeof options.adoptSessionId === "string"
             ? options.adoptSessionId
             : undefined;
+        const importOnly = options.importOnly === true;
+        if (isImportInput(parsed.data.input ?? []) && (!importOnly || !adoptId)) {
+          throw new Error("The OpenCode import is missing its session binding.");
+        }
+        if (importOnly && adoptId) {
+          if (await active.sessionIsRunning(adoptId)) {
+            throw new Error("Cannot import a running OpenCode session.");
+          }
+        }
         let sessionId = adoptId;
         if (!sessionId) {
           sessionId = await createOrReconcileSession(active, parsed.data.cwd);
@@ -2942,9 +2954,20 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
         respondResult(id, { providerThreadId: sessionId });
         answered = true;
         if (adoptId) {
+          if (importOnly) bound.importOnly = true;
           await replayHydrate(parsed.data.threadId, sessionId, active, {
             skipUserInput: options.bindOnly === true,
           });
+        }
+        if (importOnly) {
+          // History already emitted completed turns; close the bootstrap turn
+          // even when the source session has no assistant message yet.
+          emitDeltas(parsed.data.threadId, [
+            { kind: "extension.state", extensionKind: IMPORT_COMPLETION, payload: { sessionId } },
+            { kind: "turn.open" },
+            completedTurnBoundary(),
+          ]);
+          return;
         }
         if (options.bindOnly === true) {
           await finishBindOnlyStart({
@@ -2966,6 +2989,11 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
         }
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        const bound = sessions.get(parsed.data.threadId);
+        if (bound?.importOnly) {
+          bound.importOnly = false;
+          emitDeltas(parsed.data.threadId, [{ kind: "turn.open" }]);
+        }
         if (!answered) {
           respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message);
           return;
@@ -3128,6 +3156,40 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
         // that races turn/start run ahead of the first prompt.
         const forkHydration = forkHydrations.get(parsed.data.threadId);
         if (forkHydration) await forkHydration;
+        if (isImportInput(parsed.data.input)) {
+          const opening: ThreadDelta[] = [
+            ...(parsed.data.clientRequestId ? [{
+              kind: "input.accepted" as const,
+              clientRequestId: parsed.data.clientRequestId,
+            }] : []),
+            { kind: "turn.open" },
+          ];
+          const options = providerOptions(parsed.data.options);
+          if (options.importOnly === true && !bound.importOnly) {
+            if (options.adoptSessionId !== bound.sessionId) {
+              emitDeltas(parsed.data.threadId, opening);
+              throw new Error("The OpenCode import does not match the bound session.");
+            }
+            try {
+              const active = await ensureClient();
+              if (await active.sessionIsRunning(bound.sessionId)) {
+                throw new Error("Cannot restore history while the OpenCode session is running.");
+              }
+              bound.importOnly = true;
+              await replayHydrate(parsed.data.threadId, bound.sessionId, active);
+            } catch (error) {
+              bound.importOnly = false;
+              emitDeltas(parsed.data.threadId, opening);
+              throw error;
+            }
+            emitDeltas(parsed.data.threadId, [{
+              kind: "extension.state", extensionKind: IMPORT_COMPLETION,
+              payload: { sessionId: bound.sessionId },
+            }]);
+          }
+          emitDeltas(parsed.data.threadId, [...opening, completedTurnBoundary()]);
+          return;
+        }
         // ponytail: bind-only input seeds BB display; the OpenCode turn already exists
         if (bound.bindOnly) {
           bound.bindOnly = false;

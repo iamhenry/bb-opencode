@@ -1,68 +1,63 @@
 export interface ImportProject {
   id: string;
-  personal?: boolean;
   paths: string[];
 }
 
 export interface ImportEnvironmentDecision {
   projectId: string;
-  environment:
-    | { type: "project-default" }
-    | {
-        type: "host";
-        hostId: string;
-        workspace: { type: "unmanaged"; path: string };
-      };
+  environment: {
+    type: "host";
+    hostId: string;
+    workspace: { type: "unmanaged"; path: string };
+  };
 }
 
 export function normalizePath(path: string): string {
   return path.replace(/\/+$/, "") || "/";
 }
 
+/** Projects passed here must contain only paths on the selected host. */
+export function suggestImportProject(
+  directory: string,
+  projects: readonly ImportProject[],
+): string | null {
+  if (!directory.trim()) return null;
+  const target = normalizePath(directory);
+  let best = -1;
+  const matches = new Set<string>();
+  for (const project of projects) {
+    for (const path of project.paths) {
+      if (!path.trim()) continue;
+      const root = normalizePath(path);
+      const prefix = root === "/" ? root : `${root}/`;
+      if (target !== root && !target.startsWith(prefix)) continue;
+      if (root.length > best) {
+        best = root.length;
+        matches.clear();
+      }
+      if (root.length === best) matches.add(project.id);
+    }
+  }
+  return matches.size === 1 ? matches.values().next().value ?? null : null;
+}
+
+/** The chosen project is authoritative; always retain the session directory. */
 export function resolveImportEnvironment(args: {
   directory: string;
   hostId: string;
   currentProjectId: string;
   projects: readonly ImportProject[];
 }): ImportEnvironmentDecision {
-  const directory = normalizePath(args.directory);
-  const personal =
-    args.projects.find((project) => project.personal) ??
-    args.projects.find((project) => project.id === args.currentProjectId);
-
-  for (const project of args.projects) {
-    if (project.paths.some((path) => normalizePath(path) === directory)) {
-      return {
-        projectId: project.id,
-        environment: { type: "project-default" },
-      };
-    }
+  if (!args.directory.trim()) throw new Error("OpenCode session has no directory");
+  if (!args.projects.some((project) => project.id === args.currentProjectId)) {
+    throw new Error("Select an existing project");
   }
-
-  for (const project of args.projects) {
-    if (
-      project.paths.some((path) => {
-        const root = normalizePath(path);
-        return directory === root || directory.startsWith(`${root}/`);
-      })
-    ) {
-      return {
-        projectId: project.id,
-        environment: {
-          type: "host",
-          hostId: args.hostId,
-          workspace: { type: "unmanaged", path: directory },
-        },
-      };
-    }
-  }
-
   return {
-    projectId: personal?.id ?? args.currentProjectId,
+    projectId: args.currentProjectId,
     environment: {
       type: "host",
       hostId: args.hostId,
-      workspace: { type: "unmanaged", path: directory },
+      workspace: { type: "unmanaged", path: args.directory },
     },
   };
 }

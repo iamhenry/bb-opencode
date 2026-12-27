@@ -49,7 +49,7 @@ export interface OpenCodeClient {
   }): Promise<OpenCodeSession>;
   getSession(id: string): Promise<OpenCodeSession>;
   updateSession(id: string, body: { title: string }): Promise<OpenCodeSession>;
-  listSessions(): Promise<OpenCodeSession[]>;
+  listSessions(options?: { forImport: boolean }): Promise<OpenCodeSession[]>;
   sessionChildren(id: string, directory?: string): Promise<OpenCodeSession[]>;
   sessionMessages(id: string, limit?: number, before?: string): Promise<
     Array<{ info: Record<string, unknown>; parts: Array<Record<string, unknown>> }>
@@ -393,13 +393,25 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       await sdk.session.update({ sessionID: id, title: body.title } as never);
       return v1Session(await sdk.session.get({ sessionID: id }));
     },
-    async listSessions() {
-      const result = (await withTimeout(
-        sdk.session.list({ limit: 200, order: "desc", parentID: null } as never),
-        OPENCODE_SETUP_MS,
-        "session.list",
-      )) as unknown as { data?: unknown[] };
-      return (result.data ?? []).map(v1Session);
+    async listSessions(options) {
+      const sessions: OpenCodeSession[] = [];
+      let cursor: string | undefined;
+      do {
+        // Omitting parentID lists both root and child sessions.
+        const page = await withTimeout(
+          sdk.session.list({
+            limit: 200,
+            order: "desc",
+            ...(options?.forImport ? {} : { parentID: null }),
+            ...(cursor ? { cursor } : {}),
+          } as never),
+          OPENCODE_SETUP_MS,
+          "session.list",
+        );
+        sessions.push(...(page.data ?? []).map(v1Session));
+        cursor = page.cursor?.next ?? undefined;
+      } while (options?.forImport && cursor);
+      return sessions;
     },
     async sessionChildren(id) {
       const children: unknown[] = [];

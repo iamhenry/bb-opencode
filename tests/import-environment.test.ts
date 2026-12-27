@@ -1,52 +1,33 @@
 import { describe, expect, it } from "vitest";
-import { resolveImportEnvironment } from "../src/import-environment.js";
+import { resolveImportEnvironment, suggestImportProject } from "../src/import-environment.js";
 
 const projects = [
-  { id: "proj", paths: ["/work/app"] },
-  { id: "personal", personal: true, paths: ["/personal-home"] },
+  { id: "root", paths: ["/work/app"] },
+  { id: "nested", paths: ["/work/app/pkg"] },
+  { id: "personal", paths: [] },
 ];
 
-describe("import environment", () => {
-  it("uses project-default at the project root (ISC-46)", () => {
-    expect(
-      resolveImportEnvironment({
-        directory: "/work/app",
-        hostId: "h",
-        currentProjectId: "proj",
-        projects,
-      }),
-    ).toEqual({
-      projectId: "proj",
-      environment: { type: "project-default" },
+describe("import project selection", () => {
+  it("suggests the deepest directory with a path boundary", () => {
+    expect(suggestImportProject("/work/app/pkg/src", projects)).toBe("nested");
+    expect(suggestImportProject("/work/app-other", projects)).toBeNull();
+    expect(suggestImportProject("/work/app/", projects)).toBe("root");
+  });
+
+  it("requires a choice for ties and absent matches", () => {
+    expect(suggestImportProject("/work/app", [...projects, { id: "other", paths: ["/work/app/"] }])).toBeNull();
+    expect(suggestImportProject("/other", projects)).toBeNull();
+  });
+
+  it("honors the chosen project and original directory", () => {
+    expect(resolveImportEnvironment({ directory: "/work/app/pkg/", hostId: "h", currentProjectId: "personal", projects })).toEqual({
+      projectId: "personal",
+      environment: { type: "host", hostId: "h", workspace: { type: "unmanaged", path: "/work/app/pkg/" } },
     });
   });
 
-  it("uses an unmanaged host path for another existing path (ISC-47)", () => {
-    expect(
-      resolveImportEnvironment({
-        directory: "/work/app/pkg",
-        hostId: "h",
-        currentProjectId: "proj",
-        projects,
-      }),
-    ).toEqual({
-      projectId: "proj",
-      environment: {
-        type: "host",
-        hostId: "h",
-        workspace: { type: "unmanaged", path: "/work/app/pkg" },
-      },
-    });
-  });
-
-  it("lands outside all projects in the personal project (ISC-48)", () => {
-    expect(
-      resolveImportEnvironment({
-        directory: "/tmp/scratch",
-        hostId: "h",
-        currentProjectId: "proj",
-        projects,
-      }).projectId,
-    ).toBe("personal");
+  it("rejects missing directories and unknown projects", () => {
+    expect(() => resolveImportEnvironment({ directory: "", hostId: "h", currentProjectId: "root", projects })).toThrow(/directory/);
+    expect(() => resolveImportEnvironment({ directory: "/work/app", hostId: "h", currentProjectId: "unknown", projects })).toThrow(/existing project/);
   });
 });

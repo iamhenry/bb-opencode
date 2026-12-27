@@ -97,7 +97,10 @@ export const hostContract = defineRpcContract({
     }).strict(),
   },
   sessionSnapshot: {
-    input: z.object({ sessionId: z.string().min(1) }).strict(),
+    input: z.object({
+      sessionId: z.string().min(1),
+      requireIdleDirectory: z.boolean().optional(),
+    }).strict(),
     output: z
       .object({
         id: z.string(),
@@ -331,6 +334,11 @@ export const rpcContract = defineRpcContract({
     output: z
       .object({
         hostId: z.string().nullable(),
+        projects: z.array(z.object({
+          id: z.string(),
+          name: z.string(),
+          paths: z.array(z.string()),
+        }).strict()),
         sessions: z.array(
           z
             .object({
@@ -338,6 +346,7 @@ export const rpcContract = defineRpcContract({
               title: z.string().nullable(),
               directory: z.string().nullable(),
               parentID: z.string().nullable(),
+              parentProjectId: z.string().nullable(),
               blocked: z.boolean(),
               blockReason: z.string().nullable(),
               alreadyImported: z.boolean(),
@@ -360,12 +369,9 @@ export const rpcContract = defineRpcContract({
   openImported: {
     input: z
       .object({
-        projectId: z.string().min(1),
+        projectId: z.string().min(1).optional(),
         hostId: z.string().min(1),
         sessionId: z.string().min(1),
-        prompt: z.string().min(1),
-        environment: z.unknown(),
-        model: z.string().optional(),
       })
       .strict(),
     output: z.object({ threadId: z.string() }).strict(),
