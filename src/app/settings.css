@@ -15,15 +15,18 @@
   margin: 0;
 }
 
-.oc-settings__field select {
-  width: 100%;
+.oc-settings__field select,
+.oc-import__search input {
+  inline-size: 100%;
+  min-inline-size: 0;
   box-sizing: border-box;
   font: inherit;
   color: var(--foreground, inherit);
   background: var(--background, transparent);
   border: 1px solid color-mix(in srgb, var(--foreground, currentColor) 16%, transparent);
   border-radius: 0.45rem;
-  padding: 0.4rem 0.55rem;
+  padding-block: 0.4rem;
+  padding-inline: 0.55rem;
 }
 
 .oc-settings__lane,
@@ -70,9 +73,86 @@
   font-size: 0.75rem;
   margin: 0.5rem 0 0;
 }
-
 .oc-settings__msg[data-ok="false"] {
   color: var(--destructive, #dc2626);
+}
+
+.oc-import__search {
+  margin-block-start: 0.75rem;
+}
+
+.oc-import__selection {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-block: 0.75rem 0.5rem;
+}
+
+.oc-import__list {
+  max-block-size: 40vh;
+  max-block-size: 40svh;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.oc-import__list label {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: start;
+  gap: 0.5rem;
+  padding-block: 0.4rem;
+  cursor: pointer;
+}
+
+.oc-import__list input {
+  margin: 0.2em 0 0;
+}
+
+.oc-import__list span {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.oc-import__actions {
+  display: grid;
+  min-inline-size: 0;
+  gap: 0.75rem;
+  margin-block-start: 0.75rem;
+  padding-block-start: 0.75rem;
+  border-block-start: 1px solid color-mix(in srgb, var(--foreground, currentColor) 12%, transparent);
+}
+
+.oc-import__actions :is(.oc-settings__field, div, details, summary) {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.oc-import__actions .oc-settings__field select {
+  min-inline-size: 0;
+}
+
+.oc-import__actions p {
+  margin: 0;
+}
+
+.oc-import__actions > .oc-settings__btn {
+  justify-self: start;
+}
+
+.oc-task-children ul {
+  display: grid;
+  gap: 0.5rem;
+  padding: 0;
+  list-style: none;
+}
+
+.oc-task-children li > button {
+  inline-size: 100%;
+  text-align: start;
+  overflow-wrap: anywhere;
 }
 
 @media (max-width: 600px) {
