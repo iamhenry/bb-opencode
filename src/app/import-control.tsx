@@ -42,6 +42,7 @@ export function ImportControl() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [results, setResults] = useState<Record<string, ImportResult>>({});
   const [imported, setImported] = useState<Record<string, string>>({});
+  const [hideImported, setHideImported] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -50,6 +51,9 @@ export function ImportControl() {
   const eligible = sessions.filter(
     (row) => importRowState(row, Boolean(imported[row.id])).eligible,
   );
+  const visibleSessions = hideImported
+    ? sessions.filter((row) => importRowState(row, Boolean(imported[row.id])).visibleWhenHidingImported)
+    : sessions;
   const selectedRows = eligible.filter((row) => selected.has(row.id));
   const failedRows = sessions.filter((row) => results[row.id]?.error !== undefined);
   const previousImports = sessions.filter((row) =>
@@ -227,28 +231,43 @@ export function ImportControl() {
           {loading ? <p role="status">Loading sessions…</p> : null}
           {loaded && !hostId ? <p>Connect a host to bb to list OpenCode sessions.</p> : null}
           {loaded && hostId && sessions.length === 0 ? <p>No sessions on this host.</p> : null}
-          {loaded && eligible.length > 0 ? (
+          {loaded && sessions.length > 0 ? (
             <div className="oc-import__selection">
-              <button
-                type="button"
-                className="oc-settings__btn"
-                disabled={busy || selectedRows.length === eligible.length}
-                onClick={() => setSelected(new Set(eligible.map((row) => row.id)))}
-              >
-                Select all eligible
-              </button>
-              <button
-                type="button"
-                className="oc-settings__btn"
-                disabled={busy || selected.size === 0}
-                onClick={() => setSelected(new Set())}
-              >
-                Clear selection
-              </button>
+              {eligible.length > 0 ? (
+                <>
+                  <button
+                    type="button"
+                    className="oc-settings__btn"
+                    disabled={busy || selectedRows.length === eligible.length}
+                    onClick={() => setSelected(new Set(eligible.map((row) => row.id)))}
+                  >
+                    Select all eligible
+                  </button>
+                  <button
+                    type="button"
+                    className="oc-settings__btn"
+                    disabled={busy || selected.size === 0}
+                    onClick={() => setSelected(new Set())}
+                  >
+                    Clear selection
+                  </button>
+                </>
+              ) : null}
+              <label>
+                <input
+                  type="checkbox"
+                  checked={hideImported}
+                  onChange={(event) => setHideImported(event.target.checked)}
+                />{" "}
+                Hide already imported
+              </label>
             </div>
           ) : null}
+          {loaded && sessions.length > 0 && visibleSessions.length === 0 ? (
+            <p>No sessions to show. Turn off “Hide already imported” to see imported sessions.</p>
+          ) : null}
           <ul className="oc-import__list">
-            {sessions.map((row) => (
+            {visibleSessions.map((row) => (
               <li key={row.id}>
                 <label>
                   <input
@@ -351,7 +370,7 @@ export function ImportControl() {
                 Retry failed
               </button>
             ) : null}
-            {previousImports.length > 0 ? (
+            {!hideImported && previousImports.length > 0 ? (
               <details>
                 <summary>Already imported sessions</summary>
                 {previousImports.map((row) => (
