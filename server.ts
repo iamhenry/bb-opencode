@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { hostContract, rpcContract } from "./contract.js";
@@ -123,6 +124,9 @@ type ImportThreads = BbPluginApi["sdk"]["threads"] & {
 };
 const IMPORT_SETTLEMENT_MS = 120_000;
 const IMPORT_WAIT_MS = 30_000;
+const IMPORT_POLL_MS = 250;
+const IMPORT_CLAIM_WAIT_MS = 10_000;
+const IMPORT_CLAIM_POLL_MS = 100;
 // Reuse discovery for already-listed roots. Any explicit import writes a
 // durable attempt under the session claim before spawning; a repeat or an
 // ambiguous attempt always reconciles against BB before creating anything.
@@ -479,7 +483,7 @@ export default async function plugin(bb: BbPluginApi) {
           thread.providerThreadId,
         );
         const snapshot = sessionId
-          ? await host.call("sessionSnapshot", { sessionId }, { hostId })
+          ? requireDiscovery(await host.call("sessionSnapshot", { sessionId }, { hostId }))
           : null;
         const agents = await loadAgents(host, hostId, snapshot?.directory ?? undefined);
         const hydrated = hydratePickerAgent({
@@ -517,7 +521,7 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.info("import.list");
       const hostId = await firstHostId(bb);
       if (!hostId) return { hostId: null, sessions: [], projects: [] };
-      const listed = await host.call("listSessions", {}, { hostId });
+      const listed = requireDiscovery(await host.call("listSessions", {}, { hostId }));
       const importedThreads = await importThreadIdentities(bb, hostId);
       const imported = new Set(importedThreads.keys());
       const roots = listed.sessions.filter((session) => !session.parentID);
@@ -1123,6 +1127,13 @@ function fullThreadFields(thread: unknown): {
   };
 }
 
+function requireDiscovery<T>(result: T): Exclude<T, { ok: false }> {
+  if (typeof result === "object" && result !== null && "ok" in result && result.ok === false && "error" in result) {
+    throw new Error(String(result.error));
+  }
+  return result as Exclude<T, { ok: false }>;
+}
+
 type ListedSessions = {
   sessions: Array<{
     id: string;
@@ -1260,7 +1271,7 @@ export async function waitForImport(bb: BbPluginApi, threadId: string, sessionId
     if (thread.status === "error" && observedActive) {
       throw new Error("OpenCode history import failed. Open the session again to retry on the same thread.");
     }
-    await new Promise((resolve) => setTimeout(resolve, 250));
+    await delay(IMPORT_POLL_MS);
   } while (Date.now() < deadline);
   throw new Error("OpenCode history import is still pending. Open the session again shortly to check or retry on the same thread.");
 }
@@ -1309,7 +1320,7 @@ async function withImportClaim<T>(
   const claim = db.prepare(`INSERT INTO import_claims (host_id, session_id, token, started_at) VALUES (?, ?, ?, ?)
     ON CONFLICT(host_id, session_id) DO UPDATE SET token = excluded.token, started_at = excluded.started_at
     WHERE import_claims.started_at < ?`);
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + IMPORT_CLAIM_WAIT_MS;
   do {
     const now = Date.now();
     if (claim.run(hostId, sessionId, token, now, now - IMPORT_SETTLEMENT_MS).changes) {
@@ -1320,7 +1331,7 @@ async function withImportClaim<T>(
           .run(hostId, sessionId, token);
       }
     }
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await delay(IMPORT_CLAIM_POLL_MS);
   } while (Date.now() < deadline);
   throw new Error("The previous import may still be starting. Try opening the session again shortly.");
 }
@@ -1361,10 +1372,10 @@ async function restoreImportedThread(
     if (existing.metadata) await reopenImport(bb, existing.thread.id, existing.metadata);
     return { threadId: existing.thread.id, created: false, waitForCompletion: !!existing.metadata };
   }
-  const snapshot = await host.call("sessionSnapshot", {
+  const snapshot = requireDiscovery(await host.call("sessionSnapshot", {
     sessionId: input.sessionId,
     requireIdleDirectory: true,
-  }, { hostId: input.hostId }) as SessionSnapshot;
+  }, { hostId: input.hostId })) as SessionSnapshot;
   if (knownRoot && snapshot.parentID) throw new Error("This session is now a Task. Open it from its parent thread.");
   if (!snapshot.directory?.trim()) throw new Error("OpenCode session has no directory; cannot import it");
   let parent = snapshot.parentID ? identities?.get(snapshot.parentID)?.thread : undefined;
@@ -1525,11 +1536,11 @@ async function ensureRunningTaskChildThreads(
           rememberBoundTaskChild(live.childSessionId, existing.thread.id);
           return;
         }
-        const snapshot = (await host.call(
+        const snapshot = (requireDiscovery(await host.call(
           "sessionSnapshot",
           { sessionId: live.childSessionId },
           { hostId },
-        )) as SessionSnapshot;
+        ))) as SessionSnapshot;
         const childThreadId = await spawnBoundTaskChild(bb, {
           projectId,
           hostId,
@@ -1575,7 +1586,7 @@ async function listTaskChildren(
     parent.providerThreadId,
   );
   if (!hostId || !parentSessionId) return { children: [] };
-  const listed = (await host.call("listSessions", { parentSessionId, requireAvailable: true }, { hostId })) as ListedSessions;
+  const listed = (requireDiscovery(await host.call("listSessions", { parentSessionId, requireAvailable: true }, { hostId }))) as ListedSessions;
   const identities = await importThreadIdentities(bb, hostId);
   const threadBySession = new Map<string, string>();
   for (const [sessionId, identity] of identities) {
@@ -1616,7 +1627,7 @@ async function openTaskChildThread(
     }
     const parentSessionId = await resolveSessionId(bb, input.parentThreadId, parent.providerThreadId);
     if (!parentSessionId) throw new Error("Parent thread is not bound to an OpenCode session");
-    const listed = (await host.call("listSessions", { parentSessionId, requireAvailable: true }, { hostId })) as ListedSessions;
+    const listed = (requireDiscovery(await host.call("listSessions", { parentSessionId, requireAvailable: true }, { hostId }))) as ListedSessions;
     const row = listed.sessions.find((session) => session.id === input.sessionId && session.parentID === parentSessionId);
     if (!row) {
       return { threadId: null, created: false, error: "Unknown OpenCode session" };
@@ -1639,11 +1650,11 @@ async function openTaskChildThread(
     return await withImportClaim(bb, hostId, input.sessionId, async () => {
       const existing = await findImportedIdentity(bb, hostId, input.sessionId);
       if (existing?.thread.id) return { threadId: existing.thread.id, created: false, error: null };
-      const snapshot = (await host.call(
+      const snapshot = (requireDiscovery(await host.call(
         "sessionSnapshot",
         { sessionId: input.sessionId, requireIdleDirectory: true },
         { hostId },
-      )) as SessionSnapshot;
+      ))) as SessionSnapshot;
       if (!snapshot.directory?.trim()) throw new Error("OpenCode session has no directory; cannot import it");
       const threadId = await spawnBoundTaskChild(bb, {
         projectId: parent.projectId!,
@@ -1728,11 +1739,11 @@ async function loadComposerChrome(
         thread.providerThreadId,
       );
       if (hostId && sessionId) {
-        const snapshot = (await host.call(
+        const snapshot = (requireDiscovery(await host.call(
           "sessionSnapshot",
           { sessionId },
           { hostId },
-        )) as { lastUserAgent: string | null; directory: string | null };
+        ))) as { lastUserAgent: string | null; directory: string | null };
         lastUserAgent = snapshot.lastUserAgent ?? undefined;
         directory = snapshot.directory ?? undefined;
       }
@@ -1867,11 +1878,11 @@ async function syncOnAgentSwitch(
       thread.providerThreadId,
     );
     if (!hostId || !sessionId) return;
-    const snapshot = (await host.call(
+    const snapshot = (requireDiscovery(await host.call(
       "sessionSnapshot",
       { sessionId },
       { hostId },
-    )) as { lastUserAgent: string | null };
+    ))) as { lastUserAgent: string | null };
     if (snapshot.lastUserAgent === args.agent) return;
     await syncThreadToAgent(bb, host, args);
   } catch (error) {

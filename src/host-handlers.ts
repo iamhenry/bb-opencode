@@ -121,7 +121,7 @@ export async function handleListSessions(
   let attached;
   if (parentSessionId) {
     try {
-      attached = await attachOrSpawn({ dataDir, spawn: false });
+      attached = await attachOrSpawn({ dataDir, ...(requireAvailable ? {} : { spawn: false }) });
     } catch (error) {
       if (requireAvailable) throw new Error(`OpenCode is unavailable. Start the OpenCode service and retry: ${error instanceof Error ? error.message : String(error)}`);
       return { sessions: [] };
@@ -206,6 +206,26 @@ export async function handleListAgents(dataDir: string, directory?: string) {
 const SNAPSHOT_HISTORY_LIMIT = 100;
 const RUN_CHIP_HISTORY_LIMIT = 500;
 
+export type DiscoveryErrorCode = "running" | "missing_directory" | "service_error";
+
+class DiscoveryError extends Error {
+  constructor(readonly code: DiscoveryErrorCode, message: string) {
+    super(message);
+  }
+}
+
+export async function discoveryResult<T>(run: () => Promise<T>): Promise<T | { ok: false; code: DiscoveryErrorCode; error: string }> {
+  try {
+    return await run();
+  } catch (error) {
+    return {
+      ok: false,
+      code: error instanceof DiscoveryError ? error.code : "service_error",
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
 export async function handleSessionSnapshot(
   dataDir: string,
   sessionId: string,
@@ -216,11 +236,11 @@ export async function handleSessionSnapshot(
   const session = await client.getSession(sessionId);
   if (requireIdleDirectory) {
     if (await client.sessionIsRunning(sessionId)) {
-      throw new Error("Cannot import a running OpenCode session.");
+      throw new DiscoveryError("running", "Cannot import a running OpenCode session.");
     }
     const directory = session.directory && await stat(session.directory).catch(() => null);
     if (!directory || !directory.isDirectory()) {
-      throw new Error("The OpenCode session's original directory is missing or inaccessible.");
+      throw new DiscoveryError("missing_directory", "The OpenCode session's original directory is missing or inaccessible.");
     }
   }
   const messages = (await client.sessionMessages(

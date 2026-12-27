@@ -65,6 +65,12 @@ const mutationOutput = z
   })
   .strict();
 
+const discoveryFailure = z.object({
+  ok: z.literal(false),
+  code: z.enum(["running", "missing_directory", "service_error"]),
+  error: z.string(),
+}).strict();
+
 export const hostContract = defineRpcContract({
   probe: {
     input: z.object({}).strict(),
@@ -95,7 +101,7 @@ export const hostContract = defineRpcContract({
           })
           .strict(),
       ),
-    }).strict(),
+    }).strict().or(discoveryFailure),
   },
   sessionSnapshot: {
     input: z.object({
@@ -124,7 +130,7 @@ export const hostContract = defineRpcContract({
           ])
           .nullable(),
       })
-      .strict(),
+      .strict().or(discoveryFailure),
   },
   settleSession: {
     input: z.object({ sessionId: z.string().min(1) }).strict(),
