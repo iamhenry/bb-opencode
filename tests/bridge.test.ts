@@ -4529,6 +4529,246 @@ describe("provider bridge", () => {
     );
   });
 
+  it("reports failed compaction while completing the utility turn", async () => {
+    const fake = installFake();
+    fake.client.summarize = async () => {
+      throw new Error("Invalid summary template");
+    };
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    messages.length = 0;
+    send({
+      id: "turn",
+      method: "turn/start",
+      params: turnParams({ input: [{ type: "text", text: "/compact" }] }),
+    });
+    await flush();
+    const deltas = messages.flatMap((message) =>
+      message.method === "thread/delta"
+        ? ((message.params as { deltas?: Array<Record<string, unknown>> }).deltas ?? [])
+        : [],
+    );
+    expect(deltas).toContainEqual(expect.objectContaining({
+      kind: "item.close", key: { channel: "compaction" },
+      status: "failed", item: { type: "compaction" },
+    }));
+    expect(deltas).toContainEqual(expect.objectContaining({
+      kind: "provider.warning", category: "general", vouchedTurn: true,
+      summary: "Context compaction failed", details: "Invalid summary template",
+    }));
+    expect(deltas.filter((delta) => delta.kind === "context.compacted")).toEqual([]);
+    expect(deltas.filter((delta) => delta.kind === "turn.boundary")).toEqual([
+      expect.objectContaining({ kind: "turn.boundary", status: "completed" }),
+    ]);
+  });
+
+  it.each(["success", "skip", "failure"])("retains steers during compaction %s in order", async (result) => {
+    const fake = installFake();
+    fake.emitIdleAfterPrompt = false;
+    let finish!: (value: boolean) => void;
+    let fail!: (error: Error) => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    });
+    const prompts: Array<Record<string, unknown>> = [];
+    fake.promptImpl = async (_id, body) => { prompts.push(body); return {}; };
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    for (const [id, text] of [["one", "first follow-up"], ["two", "second follow-up"]]) {
+      send({ id, method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text, mentions: [] }] }) });
+    }
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(prompts).toHaveLength(0);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(threadDeltas().filter((d) => d.kind === "input.accepted" && (d.clientRequestId === "one" || d.clientRequestId === "two"))).toHaveLength(0);
+    if (result === "success") finish(true);
+    else fail(new Error(result === "skip" ? "Nothing to compact" : "Invalid summary template"));
+    await flush();
+    expect(prompts).toHaveLength(1);
+    expect(JSON.stringify(prompts[0])).toContain("first follow-up");
+    expect(prompts[0]).not.toHaveProperty("delivery");
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "one" }));
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "two" }));
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(prompts).toHaveLength(2);
+    expect(JSON.stringify(prompts[1])).toContain("second follow-up");
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "two" }));
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it.each(["success", "failure"])("ignores stale compaction %s after stop", async (result) => {
+    const fake = installFake();
+    let finish!: (value: boolean) => void;
+    let fail!: (error: Error) => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve, reject) => {
+      finish = resolve;
+      fail = reject;
+    });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "turn", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await flush();
+    fake.emitIdleAfterPrompt = false;
+    send({ id: "next", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "after" }] }) });
+    await flush();
+    messages.length = 0;
+    if (result === "success") finish(true);
+    else fail(new Error("late failure"));
+    await flush();
+    expect(deltaKinds()).not.toContain("turn.boundary");
+    expect(deltaKinds()).not.toContain("context.compacted");
+    expect(deltaKinds()).not.toContain("provider.warning");
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(deltaKinds()).toContain("turn.boundary");
+  });
+
+  it("discards compaction-held steers on stop", async () => {
+    const fake = installFake();
+    let finish!: (value: boolean) => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve) => { finish = resolve; });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held", input: [{ type: "text", text: "not after stop", mentions: [] }] }) });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await flush();
+    finish(true);
+    await flush();
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(threadDeltas().filter((d) => d.kind === "item.close" && d.status === "interrupted" && (d.key as { channel?: string })?.channel === "compaction")).toHaveLength(1);
+  });
+
+  it.each(["rejected", "timeout"])("handles a held dispatch %s without losing later inputs", async (mode) => {
+    const fake = installFake();
+    fake.emitIdleAfterPrompt = false;
+    let finish!: (value: boolean) => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve) => { finish = resolve; });
+    const prompts: string[] = [];
+    fake.promptImpl = async (_id, body) => {
+      prompts.push(JSON.stringify(body));
+      if (prompts.length === 1) throw mode === "timeout" ? new Error("session.prompt timed out after 30000ms") : Object.assign(new Error("invalid input"), { cause: { status: 400 } });
+    };
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    for (const id of ["first", "second"]) send({ id, method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text: id, mentions: [] }] }) });
+    finish(true);
+    await flush();
+    expect(prompts).toHaveLength(mode === "timeout" ? 1 : 2);
+    if (mode === "rejected") expect(prompts[1]).toContain("second");
+    else {
+      await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+      expect(prompts).toHaveLength(1);
+      expect(turnBoundaries()).toHaveLength(0);
+    }
+  });
+
+  it("keeps held inputs blocked when compaction outcome is unknown", async () => {
+    const fake = installFake();
+    let fail!: (error: Error) => void;
+    fake.client.summarize = () => new Promise<boolean>((_resolve, reject) => { fail = reject; });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    send({ id: "held", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held", input: [{ type: "text", text: "held", mentions: [] }] }) });
+    fail(new Error("Compaction outcome unknown; stop this turn before continuing: timeout"));
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "bridge.compaction.recovered", properties: { sessionID: "ses_1" } });
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("settles a queued prompt only after its dispatch completes when idle races it", async () => {
+    const fake = installFake();
+    let finishCompact!: (value: boolean) => void;
+    let finishPrompt!: () => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve) => { finishCompact = resolve; });
+    fake.promptImpl = () => new Promise<void>((resolve) => { finishPrompt = resolve; });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held", input: [{ type: "text", text: "follow up", mentions: [] }] }) });
+    finishCompact(true);
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+    finishPrompt();
+    await flush();
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps a steer arriving during the compaction handoff behind the first", async () => {
+    const fake = installFake();
+    fake.emitIdleAfterPrompt = false;
+    let finishCompact!: (value: boolean) => void;
+    let finishFirst!: () => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve) => { finishCompact = resolve; });
+    const prompts: Array<Record<string, unknown>> = [];
+    fake.promptImpl = async (_id, body) => {
+      prompts.push(body);
+      if (prompts.length === 1) await new Promise<void>((resolve) => { finishFirst = resolve; });
+    };
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    const steer = (id: string) => send({
+      id, method: "turn/steer",
+      params: turnParams({ expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text: id, mentions: [] }] }),
+    });
+    steer("first");
+    finishCompact(true);
+    await flush();
+    steer("second");
+    await flush();
+    expect(prompts).toHaveLength(1);
+    finishFirst();
+    await flush();
+    expect(prompts).toHaveLength(1);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(prompts).toHaveLength(2);
+    expect(JSON.stringify(prompts[1])).toContain("second");
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "second" }));
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("ignores the tagged compact terminal even when delivered after follow-up dispatch", async () => {
+    const fake = installFake();
+    fake.emitIdleAfterPrompt = false;
+    let finish!: (value: boolean) => void;
+    fake.client.summarize = () => new Promise<boolean>((resolve) => { finish = resolve; });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "compact", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "/compact" }] }) });
+    await flush();
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held", input: [{ type: "text", text: "follow up", mentions: [] }] }) });
+    finish(true);
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1", compactTerminal: true } });
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
   it("does not summarize again when OpenCode auto-compacts (ISC-92)", async () => {
     const fake = installFake();
     send({ id: "start", method: "thread/start", params: sessionParams() });
