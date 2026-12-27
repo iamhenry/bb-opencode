@@ -2,7 +2,8 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../contract.js";
 import { matchImportProject } from "../import-environment.js";
-import { importRowState, prepareImportJobs, runImportBatch, shouldNavigateAfterRetry, startImportBatch, type ImportResult } from "./import-batch.js";
+import { prepareImportJobs, runImportBatch, shouldNavigateAfterRetry, startImportBatch, type ImportResult } from "./import-batch.js";
+import { importPickerRows, selectVisibleEligible } from "./import-filter.js";
 
 const CREATE_PROJECT = "create-project";
 const existingProject = (id: string) => `project:${id}`;
@@ -42,24 +43,16 @@ export function ImportControl() {
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
   const [results, setResults] = useState<Record<string, ImportResult>>({});
   const [imported, setImported] = useState<Record<string, string>>({});
+  const [search, setSearch] = useState("");
   const [hideImported, setHideImported] = useState(false);
   const [progress, setProgress] = useState<{ completed: number; total: number } | null>(null);
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const eligible = sessions.filter(
-    (row) => importRowState(row, Boolean(imported[row.id])).eligible,
-  );
-  const visibleSessions = hideImported
-    ? sessions.filter((row) => importRowState(row, Boolean(imported[row.id])).visibleWhenHidingImported)
-    : sessions;
-  const selectedRows = eligible.filter((row) => selected.has(row.id));
-  const failedRows = sessions.filter((row) => results[row.id]?.error !== undefined);
-  const previousImports = sessions.filter((row) =>
-    !row.restoreState && !row.blocked && !results[row.id]?.threadId &&
-    (row.alreadyImported || imported[row.id]),
-  );
+  const { eligible, visibleSessions, visibleEligible, selectedRows, hiddenSelected, failedRows, previousImports } =
+    importPickerRows(sessions, imported, results, selected, search, hideImported);
+  const hasSearch = Boolean(search.trim());
   const projectFor = (row: ImportSession) => {
     const match = row.directory ? matchImportProject(row.directory, projects) : null;
     return overrides[row.id] ?? (match?.kind === "match" ? existingProject(match.projectId)
@@ -232,39 +225,54 @@ export function ImportControl() {
           {loaded && !hostId ? <p>Connect a host to bb to list OpenCode sessions.</p> : null}
           {loaded && hostId && sessions.length === 0 ? <p>No sessions on this host.</p> : null}
           {loaded && sessions.length > 0 ? (
-            <div className="oc-import__selection">
-              {eligible.length > 0 ? (
-                <>
-                  <button
-                    type="button"
-                    className="oc-settings__btn"
-                    disabled={busy || selectedRows.length === eligible.length}
-                    onClick={() => setSelected(new Set(eligible.map((row) => row.id)))}
-                  >
-                    Select all eligible
-                  </button>
-                  <button
-                    type="button"
-                    className="oc-settings__btn"
-                    disabled={busy || selected.size === 0}
-                    onClick={() => setSelected(new Set())}
-                  >
-                    Clear selection
-                  </button>
-                </>
-              ) : null}
-              <label>
+            <>
+              <label className="oc-settings__field oc-import__search">
+                Search session titles
                 <input
-                  type="checkbox"
-                  checked={hideImported}
-                  onChange={(event) => setHideImported(event.target.checked)}
-                />{" "}
-                Hide already imported
+                  type="search"
+                  value={search}
+                  onChange={(event) => setSearch(event.target.value)}
+                />
               </label>
-            </div>
+              <div className="oc-import__selection">
+                <button
+                  type="button"
+                  className="oc-settings__btn"
+                  disabled={busy || !visibleEligible.some((row) => !selected.has(row.id))}
+                  onClick={() => setSelected((previous) => selectVisibleEligible(previous, visibleEligible))}
+                >
+                  Select all eligible
+                </button>
+                <button
+                  type="button"
+                  className="oc-settings__btn"
+                  disabled={busy || selected.size === 0}
+                  onClick={() => setSelected(new Set())}
+                >
+                  Clear selection
+                </button>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked={hideImported}
+                    onChange={(event) => setHideImported(event.target.checked)}
+                  />{" "}
+                  Hide already imported
+                </label>
+                <span role="status" aria-atomic="true">
+                  {hiddenSelected
+                    ? `${hiddenSelected} selected ${hiddenSelected === 1 ? "session is" : "sessions are"} hidden by filters.`
+                    : ""}
+                </span>
+              </div>
+            </>
           ) : null}
           {loaded && sessions.length > 0 && visibleSessions.length === 0 ? (
-            <p>No sessions to show. Turn off “Hide already imported” to see imported sessions.</p>
+            <p role="status">
+              {hasSearch
+                ? `No sessions match your search. Try another title.${hideImported ? " You can also turn off “Hide already imported”." : ""}`
+                : "No sessions to show. Turn off “Hide already imported” to see imported sessions."}
+            </p>
           ) : null}
           <ul className="oc-import__list">
             {visibleSessions.map((row) => (

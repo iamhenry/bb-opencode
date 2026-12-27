@@ -15,15 +15,18 @@
   margin: 0;
 }
 
-.oc-settings__field select {
-  width: 100%;
+.oc-settings__field select,
+.oc-import__search input {
+  inline-size: 100%;
+  min-inline-size: 0;
   box-sizing: border-box;
   font: inherit;
   color: var(--foreground, inherit);
   background: var(--background, transparent);
   border: 1px solid color-mix(in srgb, var(--foreground, currentColor) 16%, transparent);
   border-radius: 0.45rem;
-  padding: 0.4rem 0.55rem;
+  padding-block: 0.4rem;
+  padding-inline: 0.55rem;
 }
 
 .oc-settings__lane,
@@ -72,6 +75,10 @@
 }
 .oc-settings__msg[data-ok="false"] {
   color: var(--destructive, #dc2626);
+}
+
+.oc-import__search {
+  margin-block-start: 0.75rem;
 }
 
 .oc-import__selection {
