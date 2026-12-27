@@ -78,6 +78,7 @@ export default experimental_defineHostEntry({
       return handleSessionSnapshot(
         context.experimental_paths.dataDir,
         input.sessionId,
+        input.requireIdleDirectory,
       );
     },
     async settleSession(input, context) {

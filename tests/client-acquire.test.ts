@@ -38,6 +38,20 @@ describe("acquireClient", () => {
     expect(created).toBe(3);
   });
 
+  it("keeps recovery bounded while import lists additional pages", async () => {
+    const list = vi.fn()
+      .mockResolvedValueOnce({ data: [{ id: "ses_one" }], cursor: { next: "next" } })
+      .mockResolvedValueOnce({ data: [{ id: "ses_one" }], cursor: { next: "next" } })
+      .mockResolvedValueOnce({ data: [{ id: "ses_two", parentID: "ses_one" }] });
+    openCodeMake.mockReturnValue({ session: { list } });
+    const client = createSdkClient("http://127.0.0.1:9");
+    expect((await client.listSessions()).map((row) => row.id)).toEqual(["ses_one"]);
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenNthCalledWith(1, { limit: 200, order: "desc", parentID: null });
+    expect((await client.listSessions({ forImport: true })).map((row) => row.id)).toEqual(["ses_one", "ses_two"]);
+    expect(list).toHaveBeenNthCalledWith(3, { limit: 200, order: "desc", cursor: "next" });
+  });
+
   it("warms a cold workspace before accepting an empty model catalog", async () => {
     const calls: Array<{ method: string; input: unknown }> = [];
     let modelReads = 0;

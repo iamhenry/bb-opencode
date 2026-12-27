@@ -1,3 +1,4 @@
+import { stat } from "node:fs/promises";
 import {
   acquireClient,
   createSdkClient,
@@ -117,10 +118,14 @@ export async function handleListSessions(
   parentSessionId?: string,
 ) {
   let attached;
-  try {
-    attached = await attachOrSpawn({ dataDir, spawn: false });
-  } catch {
-    return { sessions: [] };
+  if (parentSessionId) {
+    try {
+      attached = await attachOrSpawn({ dataDir, spawn: false });
+    } catch {
+      return { sessions: [] };
+    }
+  } else {
+    attached = await attachOrSpawn({ dataDir });
   }
   const client = acquire(attached.url);
   let directory: string | undefined;
@@ -133,7 +138,7 @@ export async function handleListSessions(
     }
     sessions = await client.sessionChildren(parentSessionId, directory);
   } else {
-    sessions = await client.listSessions();
+    sessions = await client.listSessions({ forImport: true });
   }
   const statuses = (await activeSessionIds(attached.url)) ?? new Set<string>();
   const mapped = sessions.map((session) => ({
@@ -199,10 +204,23 @@ export async function handleListAgents(dataDir: string, directory?: string) {
 const SNAPSHOT_HISTORY_LIMIT = 100;
 const RUN_CHIP_HISTORY_LIMIT = 500;
 
-export async function handleSessionSnapshot(dataDir: string, sessionId: string) {
+export async function handleSessionSnapshot(
+  dataDir: string,
+  sessionId: string,
+  requireIdleDirectory = false,
+) {
   const attached = await attachOrSpawn({ dataDir });
   const client = acquire(attached.url);
   const session = await client.getSession(sessionId);
+  if (requireIdleDirectory) {
+    if (await client.sessionIsRunning(sessionId)) {
+      throw new Error("Cannot import a running OpenCode session.");
+    }
+    const directory = session.directory && await stat(session.directory).catch(() => null);
+    if (!directory || !directory.isDirectory()) {
+      throw new Error("The OpenCode session's original directory is missing or inaccessible.");
+    }
+  }
   const messages = (await client.sessionMessages(
     sessionId,
     SNAPSHOT_HISTORY_LIMIT,

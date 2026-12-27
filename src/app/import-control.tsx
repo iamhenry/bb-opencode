@@ -1,12 +1,14 @@
 import { useState } from "react";
-import { useBbContext, useRpc } from "@get-bb/plugin-sdk/app";
+import { useBbNavigate, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../contract.js";
+import { suggestImportProject } from "../import-environment.js";
 
 type ImportSession = {
   id: string;
   title: string | null;
   directory: string | null;
   parentID: string | null;
+  parentProjectId: string | null;
   blocked: boolean;
   blockReason: string | null;
   alreadyImported: boolean;
@@ -14,58 +16,31 @@ type ImportSession = {
 
 export function ImportControl() {
   const rpc = useRpc<typeof rpcContract>();
-  const { projectId } = useBbContext();
+  const navigate = useBbNavigate();
+  const [projects, setProjects] = useState<Array<{ id: string; name: string; paths: string[] }>>([]);
+  const [projectOverride, setProjectOverride] = useState<string>();
   const [open, setOpen] = useState(false);
   const [hostId, setHostId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<ImportSession[]>([]);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
-  const [prompt, setPrompt] = useState("Continue this OpenCode session");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const selectedSessions = sessions.filter((row) => selected[row.id] && !row.blocked);
+  const session = selectedSessions[0];
+  const chosenProjectId = session?.parentProjectId ?? projectOverride ??
+    (session?.directory ? suggestImportProject(session.directory, projects) : null) ?? "";
 
   async function load() {
     setOpen(true);
-    const listed = await rpc.call("listImport", null);
-    setHostId(listed.hostId);
-    setSessions(listed.sessions);
-    const next: Record<string, boolean> = {};
-    const idleChildren = listed.sessions.filter(
-      (session) => !session.blocked && session.parentID,
-    );
-    for (const session of listed.sessions) {
-      next[session.id] = idleChildren.length
-        ? !session.blocked && Boolean(session.parentID)
-        : !session.blocked && !session.parentID;
-    }
-    setSelected(next);
-  }
-
-  async function confirm() {
-    if (!projectId) {
-      setError("Open a project before importing.");
-      return;
-    }
-    const sessionIds = sessions
-      .filter((session) => selected[session.id] && !session.blocked)
-      .map((session) => session.id);
-    if (sessionIds.length === 0) {
-      setError("Select at least one idle session.");
-      return;
-    }
     setBusy(true);
     setError(null);
     try {
-      const hosts = sessionIds;
-      void hosts;
-      if (!hostId) {
-        setError("No enrolled host.");
-        return;
-      }
-      await rpc.call("confirmImport", {
-        projectId,
-        hostId,
-        sessionIds,
-      });
+      const listed = await rpc.call("listImport", null);
+      setHostId(listed.hostId);
+      setSessions(listed.sessions);
+      setProjects(listed.projects);
+      setSelected({});
+      setProjectOverride(undefined);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -74,17 +49,7 @@ export function ImportControl() {
   }
 
   async function openSelected() {
-    if (!projectId) {
-      setError("Open a project before importing.");
-      return;
-    }
-    const sessionId = sessions.find(
-      (session) => selected[session.id] && !session.blocked,
-    )?.id;
-    if (!sessionId) {
-      setError("Select an idle session to open.");
-      return;
-    }
+    if (!session) return;
     setBusy(true);
     setError(null);
     try {
@@ -92,18 +57,12 @@ export function ImportControl() {
         setError("No enrolled host.");
         return;
       }
-      await rpc.call("confirmImport", {
-        projectId,
+      const { threadId } = await rpc.call("openImported", {
+        ...(chosenProjectId ? { projectId: chosenProjectId } : {}),
         hostId,
-        sessionIds: [sessionId],
+        sessionId: session.id,
       });
-      await rpc.call("openImported", {
-        projectId,
-        hostId,
-        sessionId,
-        prompt,
-        environment: { type: "project-default" },
-      });
+      navigate.toThread(threadId);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
@@ -128,58 +87,52 @@ export function ImportControl() {
         <div>
           {sessions.length === 0 ? <p>No sessions on this host.</p> : null}
           <ul>
-            {sessions.map((session) => (
-              <li key={session.id}>
+            {sessions.map((row) => (
+              <li key={row.id}>
                 <label>
                   <input
                     type="checkbox"
-                    checked={Boolean(selected[session.id])}
-                    disabled={session.blocked}
+                    checked={Boolean(selected[row.id])}
+                    disabled={row.blocked || busy}
                     onChange={(event) => {
-                      setSelected((current) => ({
-                        ...current,
-                        [session.id]: event.target.checked,
-                      }));
+                      const next = { ...selected, [row.id]: event.target.checked };
+                      const first = sessions.find((candidate) => next[candidate.id] && !candidate.blocked);
+                      if (first?.id !== session?.id) setProjectOverride(undefined);
+                      setSelected(next);
                     }}
                   />
-                  {session.title ?? session.id}
-                  {session.parentID ? " (child)" : ""}
-                  {session.blockReason ? ` — ${session.blockReason}` : ""}
+                  {row.title ?? row.id}
+                  {row.parentID ? " (child)" : ""}
+                  {row.blockReason ? ` — ${row.blockReason}` : ""}
                 </label>
               </li>
             ))}
           </ul>
-          <input
-            value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
-            aria-label="First message after import"
-          />
-          <button type="button" className="oc-settings__btn" onClick={() => void confirm()} disabled={busy}>
-            Save pending adopt
-          </button>
+          {session && !session.alreadyImported ? (
+            <label>
+              Project
+              <select
+                value={chosenProjectId}
+                onChange={(event) => setProjectOverride(event.target.value)}
+                disabled={busy || Boolean(session.parentProjectId)}
+              >
+                <option value="">Choose a project</option>
+                {projects.map((project) => (
+                  <option key={project.id} value={project.id}>{project.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : null}
+          {sessions.length > 0 && !session ? <p>Select at least one session to open.</p> : null}
           <button
             type="button"
             className="oc-settings__btn"
             onClick={() => void openSelected()}
-            disabled={busy}
+            disabled={busy || !session}
           >
-            Open selected
+            {selectedSessions.length > 1 ? "Open first selected" : "Open selected"}
           </button>
-          <button
-            type="button"
-            className="oc-settings__btn"
-            onClick={() => void openSelected()}
-            disabled={
-              busy ||
-              !sessions.some(
-                (session) =>
-                  selected[session.id] && session.parentID && !session.blocked,
-              )
-            }
-          >
-            Open this Task
-          </button>
-          {error ? <p>{error}</p> : null}
+          {error ? <p role="alert">{error}</p> : null}
         </div>
       ) : null}
     </div>

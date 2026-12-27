@@ -17,6 +17,8 @@ export interface HydrateMessage {
     id?: string;
     type?: string;
     text?: string;
+    filename?: string;
+    url?: string;
     tool?: string;
     state?: {
       status?: string;
@@ -125,12 +127,29 @@ export function completedTurnBoundary(
   };
 }
 
-function userText(message: HydrateMessage): string {
+function rawUserText(message: HydrateMessage): string {
   return message.parts
     .filter((part) => part.type === "text" && part.text)
     .map((part) => part.text ?? "")
-    .join("")
-    .trim();
+    .join("");
+}
+
+function userText(message: HydrateMessage): string {
+  return rawUserText(message).trim();
+}
+
+function userAttachments(message: HydrateMessage): string[] {
+  return message.parts.filter((part) => part.type === "file").map((part) => {
+    const name = (part.filename || "Attachment").replace(/[\r\n]/g, " ").replace(/[\\[\]]/g, "\\$&");
+    if (!part.url) return `Attachment: ${name}`;
+    try {
+      const url = new URL(part.url);
+      if (["file:", "https:", "http:"].includes(url.protocol)) {
+        return `Attachment: [${name}](<${url.href.replace(/[<>]/g, encodeURIComponent)}>)`;
+      }
+    } catch { /* not a portable link */ }
+    return `Attachment: ${name} (retained in OpenCode)`;
+  });
 }
 
 export function firstUserText(messages: readonly HydrateMessage[]): string | undefined {
@@ -165,16 +184,20 @@ export function hydrateDeltas(args: {
     if (!message) continue;
     if (message.info.role === "user") {
       closeTurn();
-      const text = userText(message);
-      const seeded = firstUser && !!seed && stripSubagentPrefix(text) === seed;
+      const originalText = userText(message);
+      const seeded = firstUser && !!seed && stripSubagentPrefix(originalText) === seed;
+      const attachments = userAttachments(message);
+      const rawText = rawUserText(message);
+      const replayText = [!seeded ? rawText : "", ...attachments]
+        .filter(Boolean).join("\n\n");
       firstUser = false;
       if (args.skipUserInput) {
-        if (text) {
+        if (rawText || attachments.length) {
           if (!turnOpen) {
             deltas.push({ kind: "turn.open" });
             turnOpen = true;
           }
-          if (!seeded) deltas.push({ kind: "input.provider", text });
+          if (replayText) deltas.push({ kind: "input.provider", text: replayText });
         }
         checkpoint =
           typeof message.info.id === "string" ? message.info.id : undefined;
@@ -182,7 +205,7 @@ export function hydrateDeltas(args: {
       }
       deltas.push({ kind: "turn.open" });
       turnOpen = true;
-      if (text && !seeded) deltas.push({ kind: "input.provider", text });
+      if (replayText) deltas.push({ kind: "input.provider", text: replayText });
       checkpoint =
         typeof message.info.id === "string" ? message.info.id : undefined;
       continue;
@@ -199,7 +222,12 @@ export function hydrateDeltas(args: {
       });
       deltas.push(...mapped);
       if (part.type === "text" && part.text) {
-        deltas.push(...closeText(part.id ?? "anon", part.text));
+        const channel = state.textChannelByPart.get(part.id ?? "anon");
+        if (channel && !state.closedTextChannels.has(channel)) {
+          deltas.push(...closeText(channel, part.text));
+          state.closedTextChannels.add(channel);
+          if (state.openTextChannel === channel) state.openTextChannel = undefined;
+        }
       }
       if (part.type === "reasoning" && part.text) {
         deltas.push(...closeReasoning(part.id ?? "anon", part.text));
