@@ -17,8 +17,8 @@ export function isCompactRequest(
       if (!mention || typeof mention !== "object") continue;
       const resource = (mention as { resource?: unknown }).resource;
       if (!resource || typeof resource !== "object") continue;
-      const rec = resource as { kind?: unknown; name?: unknown; origin?: unknown };
-      if (rec.kind === "command" && rec.name === "compact" && rec.origin === "builtin") {
+      const rec = resource as { kind?: unknown; name?: unknown; origin?: unknown; trigger?: unknown };
+      if (rec.kind === "command" && rec.name === "compact" && rec.origin === "builtin" && rec.trigger !== "$") {
         return true;
       }
     }

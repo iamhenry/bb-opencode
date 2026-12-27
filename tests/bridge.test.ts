@@ -91,6 +91,26 @@ describe("provider bridge", () => {
     await flush();
   }
 
+  it("continues an adopted session with the original $skill text, including $compact", async () => {
+    const fake = installFake();
+    send({ id: "start", method: "thread/start", params: sessionParams({
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "adopted" } },
+    }) });
+    await flush();
+    const text = "$compact please review this";
+    send({ id: "turn", method: "turn/start", params: turnParams({
+      providerThreadId: "adopted",
+      input: [{ type: "text", text, mentions: [{ start: 0, end: 8, resource: {
+        kind: "command", trigger: "$", name: "compact", source: "skill",
+        origin: "user", label: "$compact", argumentHint: null,
+      } }] }],
+    }) });
+    await flush();
+    expect(messages.find((message) => message.id === "turn")).toMatchObject({ result: {} });
+    expect(fake.lastPrompt).toMatchObject({ id: "adopted", body: { parts: [{ type: "text", text }] } });
+    expect(fake.calls.summarize).toHaveLength(0);
+  });
+
   it("steers a live turn natively without aborting or switching agent", async () => {
     const fake = installFake();
     await startLiveTurn(fake);
