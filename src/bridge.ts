@@ -19,7 +19,7 @@ import {
   turnSteerParamsSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
 import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
-import { createSdkClient, type OpenCodeClient, type OpenCodeSession } from "./client.js";
+import { createSdkClient, isRejectedSessionRequest, type OpenCodeClient, type OpenCodeSession } from "./client.js";
 import { debugLog, recentDebugLog, resetDebugLogForTests } from "./debug-log.js";
 import { OrderedEventPump } from "./event-pump.js";
 import { readCompleteHistory } from "./history-pages.js";
@@ -172,6 +172,11 @@ interface SteerRestart {
   };
 }
 
+interface PendingPrompt {
+  body: Record<string, unknown>;
+  clientRequestId?: string;
+}
+
 interface LiveTurn {
   threadId: string;
   sessionId: string;
@@ -181,7 +186,13 @@ interface LiveTurn {
   parentBoundaryEmitted: boolean;
   liveChildIds: Set<string>;
   childWork: Map<string, ChildWork>;
-  pendingPrompts: Array<Record<string, unknown>>;
+  pendingPrompts: PendingPrompt[];
+  compacting?: boolean;
+  compactItemOpen?: boolean;
+  handoffBlocked?: boolean;
+  ambiguousPrompt?: PendingPrompt;
+  dispatchingQueued?: boolean;
+  queuedIdleSeen?: boolean;
   retryWarned: Set<string>;
   userMessageIds: Set<string>;
   bindOnly?: boolean;
@@ -2007,7 +2018,29 @@ async function onOpenCodeEvent(event: {
     return;
   }
 
+  if (event.type === "bridge.compaction.recovered") {
+    if (sessionId === live.sessionId && live.compacting && !live.compactItemOpen && !live.stopping && client) {
+      await finishCompactTurn({ threadId, sessionId, active: client }, live);
+    }
+    return;
+  }
+
   if (event.type === "session.idle" || event.type === "session.status") {
+    if ((event.properties as { compactTerminal?: boolean } | undefined)?.compactTerminal) return;
+    if (sessionId === live.sessionId && event.type === "session.idle" && live.handoffBlocked && live.ambiguousPrompt && client) {
+      try {
+        const messages = await readSessionMessages(client, sessionId, "queued-reconcile", RECONCILE_HISTORY_LIMIT);
+        if (liveTurns.get(threadId) !== live || live.stopping) return;
+        if (messages.some((message) => message.info.id === live.pollUserMessageId)) {
+          if (live.ambiguousPrompt.clientRequestId) emitDeltas(threadId, [{ kind: "input.accepted", clientRequestId: live.ambiguousPrompt.clientRequestId }]);
+          live.ambiguousPrompt = undefined;
+          live.handoffBlocked = false;
+          live.compacting = false;
+          await settleIssuedTurn(threadId, sessionId, client);
+        }
+      } catch { /* remain blocked until explicit recovery */ }
+      return;
+    }
     const status =
       event.type === "session.idle"
         ? { kind: "idle" as const }
@@ -2095,6 +2128,7 @@ async function onOpenCodeEvent(event: {
   }
 
   if (event.type === "session.error") {
+    if ((event.properties as { compactTerminal?: boolean } | undefined)?.compactTerminal) return;
     const error =
       event.properties && typeof event.properties === "object"
         ? (event.properties as { error?: unknown }).error
@@ -2102,6 +2136,7 @@ async function onOpenCodeEvent(event: {
     const described = describeSessionError(error);
     debugLog(`session error ses=${sessionId} ${described.status}`);
     if (sessionId === live.sessionId) {
+      if (live.compacting) return;
       if (live.steerRestart) {
         rememberSteerTerminal(live, {
           kind: "error",
@@ -3282,11 +3317,19 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       parsed.data.intent === "interrupt"
         ? liveTurns.get(parsed.data.threadId)
         : undefined;
-    if (stoppingLive) stoppingLive.stopping = true;
+    if (stoppingLive) {
+      stoppingLive.stopping = true;
+      if (stoppingLive.compactItemOpen) {
+        stoppingLive.compactItemOpen = false;
+        emitDeltas(parsed.data.threadId, [{ kind: "item.close", key: { channel: "compaction" }, status: "interrupted", item: { type: "compaction" } }]);
+      }
+    }
     void (async () => {
       try {
         if (parsed.data.intent === "interrupt") {
-          const active = await ensureClient();
+          // A live compaction already owns this client. Avoid a health probe
+          // that can time out under load and trigger service recovery on Stop.
+          const active = stoppingLive?.compacting && client ? client : await ensureClient();
           await rejectPendingPermissions(parsed.data.threadId);
           const live = stoppingLive ?? liveTurns.get(parsed.data.threadId);
           if (live) {
@@ -3317,6 +3360,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
           if (live && !live.parentBoundaryEmitted) {
             live.parentBoundaryEmitted = true;
             emitDeltas(parsed.data.threadId, [
+              ...(live.compactItemOpen ? [{ kind: "item.close" as const, key: { channel: "compaction" }, status: "interrupted" as const, item: { type: "compaction" as const } }] : []),
               ...closeOpenedItems(live.mapState),
               {
                 kind: "turn.boundary",
@@ -3352,7 +3396,12 @@ async function settleIssuedTurn(
   active: OpenCodeClient,
 ): Promise<void> {
   const liveAfter = liveTurns.get(threadId);
-  if (!liveAfter || liveAfter.parentBoundaryEmitted || liveAfter.settling) return;
+  if (!liveAfter || liveAfter.parentBoundaryEmitted || liveAfter.settling || liveAfter.stopping) return;
+  if (liveAfter.dispatchingQueued) {
+    liveAfter.queuedIdleSeen = true;
+    return;
+  }
+  if (liveAfter.compacting || liveAfter.handoffBlocked) return;
   const settlementRestart = liveAfter.steerRestart;
   if (settlementRestart && settlementRestart.phase !== "running") {
     debugLog(`settle wait steer restart ses=${sessionId}`);
@@ -3565,7 +3614,7 @@ async function recoverEnsureTitle(sessionId: string): Promise<boolean> {
   }
 }
 
-function takeQueuedSteer(live: LiveTurn): Record<string, unknown> | undefined {
+function takeQueuedSteer(live: LiveTurn): PendingPrompt | undefined {
   return live.pendingPrompts.shift();
 }
 
@@ -3732,28 +3781,62 @@ async function flushSteerBody(
   sessionId: string,
   active: OpenCodeClient,
   live: LiveTurn,
-  queued: Record<string, unknown>,
+  queued: PendingPrompt,
 ): Promise<void> {
+  live.dispatchingQueued = true;
   try {
-    await promptForLiveTurn(
-      active,
-      sessionId,
-      live,
-      queued,
-      boundDirectory(sessionId),
-    );
-  } catch (error) {
-    live.parentBoundaryEmitted = true;
-    dropLiveTurn(threadId);
-    emitDeltas(threadId, [
-      {
-        kind: "turn.boundary",
-        status: "failed",
-        error: {
-          message: error instanceof Error ? error.message : String(error),
-        },
-      },
-    ]);
+    let current: PendingPrompt | undefined = queued;
+    while (current && liveTurns.get(threadId) === live && !live.stopping) {
+      const previousPollId = live.pollUserMessageId;
+      const previousCheckpointId = live.turnUserMessageId;
+      try {
+        await promptForLiveTurn(active, sessionId, live, current.body, boundDirectory(sessionId));
+        if (current.clientRequestId && liveTurns.get(threadId) === live && !live.stopping) {
+          emitDeltas(threadId, [{ kind: "input.accepted", clientRequestId: current.clientRequestId }]);
+        }
+        break;
+      } catch (error) {
+        if (liveTurns.get(threadId) !== live || live.stopping) return;
+        emitDeltas(threadId, [{
+          kind: "provider.warning",
+          category: "general",
+          summary: "Queued input dispatch failed",
+          details: error instanceof Error ? error.message : String(error),
+          vouchedTurn: true,
+        }]);
+        if (!isRejectedSessionRequest(error)) {
+          // The service may have accepted this prompt. Wait for its exact message in history.
+          live.handoffBlocked = true;
+          live.ambiguousPrompt = current;
+          const uncertain = current;
+          setTimeout(() => {
+            if (liveTurns.get(threadId) !== live || live.ambiguousPrompt !== uncertain || live.stopping) return;
+            const ids = [uncertain, ...live.pendingPrompts]
+              .map((prompt) => prompt.clientRequestId)
+              .filter(Boolean)
+              .join(", ");
+            emitDeltas(threadId, [{
+              kind: "provider.warning",
+              category: "general",
+              summary: "Queued input outcome unknown",
+              details: `Stop this turn; do not resend the first input until checking history. Held request IDs: ${ids || "unavailable"}`,
+              vouchedTurn: true,
+            }]);
+          }, 60_000).unref();
+          return;
+        }
+        live.pollUserMessageId = previousPollId;
+        live.turnUserMessageId = previousCheckpointId;
+        current = takeQueuedSteer(live);
+        if (!current) live.queuedIdleSeen = true;
+      }
+    }
+  } finally {
+    live.dispatchingQueued = false;
+    if (live.queuedIdleSeen && !live.handoffBlocked && liveTurns.get(threadId) === live && !live.stopping) {
+      live.queuedIdleSeen = false;
+      await settleIssuedTurn(threadId, sessionId, active);
+    }
   }
 }
 
@@ -3832,6 +3915,11 @@ async function runSteer(args: {
   if (!live) {
     if (present) return;
     await runPrompt(args);
+    return;
+  }
+
+  if (live.compacting || live.handoffBlocked || live.dispatchingQueued || live.pendingPrompts.length > 0) {
+    live.pendingPrompts.push({ body: built.body, clientRequestId: args.clientRequestId });
     return;
   }
 
@@ -3969,8 +4057,6 @@ async function runCompact(args: {
   const live = liveTurns.get(args.threadId);
   if (!live) return;
   if (compactInFlight.has(args.sessionId)) {
-    live.parentBoundaryEmitted = true;
-    dropLiveTurn(args.threadId);
     emitDeltas(args.threadId, [
       {
         kind: "provider.warning",
@@ -3979,13 +4065,14 @@ async function runCompact(args: {
         details: "A compact is already running",
         vouchedTurn: true,
       },
-      completedTurnBoundary(),
     ]);
+    await finishCompactTurn(args, live);
     return;
   }
   compactInFlight.add(args.sessionId);
   compactIssued.add(args.sessionId);
   const key = { channel: "compaction" };
+  live.compactItemOpen = true;
   emitDeltas(args.threadId, [
     {
       kind: "item.open",
@@ -3999,10 +4086,13 @@ async function runCompact(args: {
   ]);
   try {
     const model = await resolveCompactModel(args.active, args.options);
+    if (liveTurns.get(args.threadId) !== live || live.stopping) return;
     if (!model) {
       throw new Error("No OpenCode model available to compact");
     }
     await args.active.summarize(args.sessionId, model);
+    if (liveTurns.get(args.threadId) !== live || live.stopping) return;
+    live.compactItemOpen = false;
     emitDeltas(args.threadId, [
       {
         kind: "item.close",
@@ -4019,12 +4109,10 @@ async function runCompact(args: {
       },
       { kind: "context.compacted" },
     ]);
-    live.parentBoundaryEmitted = true;
-    dropLiveTurn(args.threadId);
-    // BB already shows the history; replaying it here appended every reply again.
-    emitDeltas(args.threadId, [completedTurnBoundary()]);
   } catch (error) {
+    if (liveTurns.get(args.threadId) !== live || live.stopping) return;
     const message = error instanceof Error ? error.message : String(error);
+    live.compactItemOpen = false;
     if (isCompactionSkipError(message)) {
       emitDeltas(args.threadId, [
         {
@@ -4041,32 +4129,51 @@ async function runCompact(args: {
           item: { type: "compaction" },
         },
       ]);
-      live.parentBoundaryEmitted = true;
-      dropLiveTurn(args.threadId);
-      emitDeltas(args.threadId, [completedTurnBoundary()]);
       compactIssued.delete(args.sessionId);
+    } else {
+      compactIssued.delete(args.sessionId);
+      emitDeltas(args.threadId, [
+        {
+          kind: "item.close",
+          key,
+          status: "failed",
+          item: { type: "compaction" },
+        },
+        {
+          kind: "provider.warning",
+          category: "general",
+          summary: "Context compaction failed",
+          details: message,
+          vouchedTurn: true,
+        },
+      ]);
+    }
+    if (message.startsWith("Compaction outcome unknown;")) {
+      const ids = live.pendingPrompts.map((prompt) => prompt.clientRequestId).filter(Boolean).join(", ");
+      emitDeltas(args.threadId, [{ kind: "provider.warning", category: "general", summary: "Held inputs need recovery", details: `Stop this turn if compaction does not finish. Held request IDs: ${ids || "unavailable"}`, vouchedTurn: true }]);
       return;
     }
-    live.parentBoundaryEmitted = true;
-    dropLiveTurn(args.threadId);
-    compactIssued.delete(args.sessionId);
-    emitDeltas(args.threadId, [
-      {
-        kind: "item.close",
-        key,
-        status: "failed",
-        item: { type: "compaction" },
-      },
-      {
-        kind: "turn.boundary",
-        status: "failed",
-        error: { message },
-      },
-    ]);
   } finally {
     compactInFlight.delete(args.sessionId);
     compactIssued.delete(args.sessionId);
   }
+  await finishCompactTurn(args, live);
+}
+
+async function finishCompactTurn(
+  args: { threadId: string; sessionId: string; active: OpenCodeClient },
+  live: LiveTurn,
+): Promise<void> {
+  if (liveTurns.get(args.threadId) !== live || live.stopping) return;
+  live.compacting = false;
+  const queued = takeQueuedSteer(live);
+  if (queued) {
+    await flushSteerBody(args.threadId, args.sessionId, args.active, live, queued);
+    return;
+  }
+  live.parentBoundaryEmitted = true;
+  dropLiveTurn(args.threadId);
+  emitDeltas(args.threadId, [completedTurnBoundary()]);
 }
 
 async function runPrompt(args: {
@@ -4079,7 +4186,12 @@ async function runPrompt(args: {
   const existing = liveTurns.get(args.threadId);
   if (existing?.promptIssued) {
     const built = steerPromptBody(args);
-    if (built.ok) existing.pendingPrompts.push(built.body);
+    if (built.ok) {
+      existing.pendingPrompts.push({
+        body: built.body,
+        clientRequestId: args.clientRequestId,
+      });
+    }
     return;
   }
   if (!existing) {
@@ -4088,6 +4200,7 @@ async function runPrompt(args: {
   const live = liveTurns.get(args.threadId);
   if (!live) return;
   live.promptIssued = true;
+  live.compacting = isCompactRequest(args.input);
   if (args.clientRequestId) {
     emitDeltas(args.threadId, [
       {
@@ -4105,6 +4218,16 @@ async function runPrompt(args: {
       args.threadId,
       error instanceof Error ? error.message : String(error),
     );
+    return;
+  }
+  if (live.compacting) {
+    if (liveTurns.get(args.threadId) !== live || live.stopping) return;
+    await runCompact({
+      threadId: args.threadId,
+      sessionId: args.sessionId,
+      options: args.options,
+      active,
+    });
     return;
   }
   const options = providerOptions(args.options);
@@ -4154,15 +4277,6 @@ async function runPrompt(args: {
         ? resolved.variant
         : openCodeVariantFor(reasoningLevelOf(args.options));
     const slash = parseLeadingSlash(firstTextPart(args.input));
-    if (isCompactRequest(args.input)) {
-      await runCompact({
-        threadId: args.threadId,
-        sessionId: args.sessionId,
-        options: args.options,
-        active,
-      });
-      return;
-    }
     compactIssued.delete(args.sessionId);
     if (slash && !hasNonTextParts(args.input)) {
       const cwd = sessions.get(args.threadId)?.cwd;

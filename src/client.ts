@@ -1,4 +1,5 @@
 import { OpenCode } from "@opencode/client";
+import { randomUUID } from "node:crypto";
 import { debugLog } from "./debug-log.js";
 import {
   createV2EventState,
@@ -131,6 +132,27 @@ export function directoryQuery(directory?: string): string {
 export const OPENCODE_SETUP_MS = 8_000;
 export const OPENCODE_REPLY_MS = 8_000;
 export const OPENCODE_PROMPT_MS = 30_000;
+const REJECTED_SESSION_REQUESTS = new Set([
+  "InvalidRequestError",
+  "UnauthorizedError",
+  "ConflictError",
+  "SessionNotFoundError",
+]);
+
+export function isRejectedSessionRequest(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as {
+    _tag?: string;
+    name?: string;
+    status?: number;
+    statusCode?: number;
+    cause?: { status?: number };
+  };
+  const status = failure.status ?? failure.statusCode ?? failure.cause?.status;
+  return REJECTED_SESSION_REQUESTS.has(failure._tag ?? failure.name ?? "") ||
+    (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429);
+}
+
 const MODEL_CATALOG_WARMUP_RETRY_MS = 150;
 /** V2 rejects `limit` above 200 on message lists. */
 const MESSAGE_PAGE_MAX = 200;
@@ -317,38 +339,90 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
   }
 
   // V2 `compact` returns once queued; V1 callers expect it to return when done.
-  const compactWaiters = new Map<string, (error?: string) => void>();
-  function settleCompaction(event: Rec): void {
-    if (event.type !== "session.compaction.ended" && event.type !== "session.compaction.failed") return;
+  interface CompactWaiter {
+    id: string;
+    delivered: boolean;
+    responsePending: boolean;
+    buffered: Array<{ event: Rec; translated: ReturnType<typeof translateV2Event> }>;
+    timedOut: boolean;
+    outcome?: { error?: string };
+    resolve: (error?: string) => void;
+  }
+  const compactWaiters = new Map<string, CompactWaiter>();
+  const handlers = new Map<(event: { type: string; properties?: unknown }) => void, number>();
+  function emit(event: { type: string; properties?: unknown }): void {
+    for (const handler of [...handlers.keys()]) {
+      try {
+        handler(event);
+      } catch {
+        /* handler errors are the bridge's */
+      }
+    }
+  }
+  function observeCompaction(event: Rec): (() => void) | undefined {
     const data = (event.data ?? {}) as Rec;
     const waiter = compactWaiters.get(String(data.sessionID));
-    if (!waiter) return;
+    if (!waiter) return undefined;
+    if (event.type === "session.inbox.delivered" && data.inboxID === waiter.id) waiter.delivered = true;
+    if (event.type === "session.compaction.started" && data.reason === "manual" && data.inputID === waiter.id) waiter.delivered = true;
+    if (event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
+      if (data.reason !== "manual" || !waiter.delivered || (data.inputID && data.inputID !== waiter.id)) return undefined;
+      waiter.outcome = {
+        ...(event.type === "session.compaction.failed"
+          ? { error: String((data.error as Rec)?.message ?? data.error ?? "Compaction failed") }
+          : {}),
+      };
+      return undefined;
+    }
+    if (!waiter.delivered || ![
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+    ].includes(String(event.type))) return undefined;
     compactWaiters.delete(String(data.sessionID));
-    waiter(event.type === "session.compaction.failed" ? String((data.error as Rec)?.message ?? data.error ?? "Compaction failed") : undefined);
+    const error = event.type === "session.execution.failed"
+      ? String((data.error as Rec)?.message ?? data.error ?? "Compaction execution failed")
+      : event.type === "session.execution.interrupted"
+        ? "Compaction execution interrupted"
+        : waiter.outcome?.error ?? (waiter.outcome ? undefined : "Compaction ended without an outcome");
+    return () => {
+      waiter.resolve(error);
+      if (waiter.timedOut) emit({ type: "bridge.compaction.recovered", properties: { sessionID: String(data.sessionID), error } });
+    };
+  }
+
+  function emitCompactionEvents(event: Rec, translated: ReturnType<typeof translateV2Event>): void {
+    const finishCompact = observeCompaction(event);
+    for (const delta of translated) {
+      emit(finishCompact
+        ? { ...delta, properties: { ...(delta.properties as Rec), compactTerminal: true } }
+        : delta);
+    }
+    finishCompact?.();
   }
 
   // One V2 event stream per client, fanned out to every distinct handler.
-  const handlers = new Map<(event: { type: string; properties?: unknown }) => void, number>();
   let stream: AbortController | undefined;
   function startStream(): void {
     if (stream) return;
     const controller = new AbortController();
     stream = controller;
     const state = createV2EventState();
-    const emit = (event: { type: string; properties?: unknown }) => {
-      for (const handler of [...handlers.keys()]) {
-        try {
-          handler(event);
-        } catch {
-          /* handler errors are the bridge's */
-        }
-      }
-    };
     void (async () => {
       try {
         for await (const event of sdk.event.subscribe({ signal: controller.signal } as never)) {
-          settleCompaction(event as unknown as Rec);
-          for (const translated of translateV2Event(state, event)) emit(translated);
+          const raw = event as unknown as Rec;
+          const eventData = raw.data as Rec | undefined;
+          const waiter = compactWaiters.get(String(eventData?.sessionID));
+          const translated = translateV2Event(state, event);
+          if (waiter?.responsePending && waiter.buffered.length < 256 &&
+              /^(session\.inbox\.delivered|session\.compaction\.(started|ended|failed)|session\.execution\.(succeeded|failed|interrupted))$/.test(String(raw.type))) {
+            // The returned inbox ID can differ. Keep candidate terminals off
+            // the bridge until they can be classified against that ID.
+            waiter.buffered.push({ event: raw, translated });
+          } else {
+            emitCompactionEvents(raw, translated);
+          }
         }
         if (!controller.signal.aborted) emit({ type: "server.disconnected" });
       } catch (error) {
@@ -619,14 +693,55 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
     },
     async summarize(id) {
       startStream();
-      const done = new Promise<void>((resolve, reject) => {
-        compactWaiters.set(id, (error) => (error ? reject(new Error(error)) : resolve()));
+      if (compactWaiters.has(id)) throw new Error("A compact is already running");
+      let waiter!: CompactWaiter;
+      const done = new Promise<string | undefined>((resolve) => {
+        waiter = {
+          id: `msg_${randomUUID().replaceAll("-", "")}`,
+          delivered: false,
+          responsePending: true,
+          buffered: [],
+          timedOut: false,
+          resolve,
+        };
+        compactWaiters.set(id, waiter);
       });
+      let uncertain = false;
       try {
-        await withTimeout(sdk.session.compact({ sessionID: id }), OPENCODE_REPLY_MS, "session.compact");
-        await withTimeout(done, 10 * 60_000, "session.compaction");
+        try {
+          const entry = await withTimeout(sdk.session.compact({ sessionID: id, id: waiter.id }), OPENCODE_REPLY_MS, "session.compact");
+          // The service can coalesce queued compactions and return the existing ID.
+          // If its delivery was already observed, we cannot safely reconstruct it;
+          // the bounded timeout below keeps handoff blocked rather than guessing.
+          if (entry?.id && entry.id !== waiter.id) {
+            waiter.id = entry.id;
+            waiter.delivered = false;
+            waiter.outcome = undefined;
+          }
+        } catch (error) {
+          if (isRejectedSessionRequest(error)) {
+            compactWaiters.delete(id);
+            for (const { translated } of waiter.buffered) translated.forEach(emit);
+            throw error;
+          }
+          // A lost response does not imply the durable inbox entry was rejected.
+          uncertain = true;
+        }
+        waiter.responsePending = false;
+        for (const { event, translated } of waiter.buffered) emitCompactionEvents(event, translated);
+        waiter.buffered = [];
+        const error = await withTimeout(done, 10 * 60_000, "session.compaction");
+        uncertain = false;
+        if (error) throw new Error(error);
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("session.compaction timed out")) {
+          uncertain = true;
+          waiter.timedOut = true;
+          throw new Error(`Compaction outcome unknown; stop this turn before continuing: ${error.message}`);
+        }
+        throw error;
       } finally {
-        compactWaiters.delete(id);
+        if (!uncertain && compactWaiters.get(id) === waiter) compactWaiters.delete(id);
       }
       return true;
     },
