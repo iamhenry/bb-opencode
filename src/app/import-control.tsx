@@ -24,6 +24,8 @@ export function ImportControl() {
   const [sessions, setSessions] = useState<ImportSession[]>([]);
   const [selected, setSelected] = useState<Record<string, boolean>>({});
   const [busy, setBusy] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const [loaded, setLoaded] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const selectedSessions = sessions.filter((row) => selected[row.id] && !row.blocked);
   const session = selectedSessions[0];
@@ -33,23 +35,29 @@ export function ImportControl() {
   async function load() {
     setOpen(true);
     setBusy(true);
+    setLoading(true);
+    setLoaded(false);
     setError(null);
+    setSessions([]);
+    setHostId(null);
+    setSelected({});
+    setProjectOverride(undefined);
     try {
       const listed = await rpc.call("listImport", null);
       setHostId(listed.hostId);
       setSessions(listed.sessions);
       setProjects(listed.projects);
-      setSelected({});
-      setProjectOverride(undefined);
+      setLoaded(true);
     } catch (cause) {
       setError(cause instanceof Error ? cause.message : String(cause));
     } finally {
       setBusy(false);
+      setLoading(false);
     }
   }
 
   async function openSelected() {
-    if (!session) return;
+    if (!session || (!session.alreadyImported && !chosenProjectId)) return;
     setBusy(true);
     setError(null);
     try {
@@ -85,8 +93,9 @@ export function ImportControl() {
       </div>
       {open ? (
         <div>
-          {sessions.length === 0 ? <p>No sessions on this host.</p> : null}
-          <ul>
+          {loading ? <p role="status">Loading sessions…</p> : null}
+          {loaded && sessions.length === 0 ? <p>No sessions on this host.</p> : null}
+          <ul className="oc-import__list">
             {sessions.map((row) => (
               <li key={row.id}>
                 <label>
@@ -101,38 +110,42 @@ export function ImportControl() {
                       setSelected(next);
                     }}
                   />
-                  {row.title ?? row.id}
-                  {row.parentID ? " (child)" : ""}
-                  {row.blockReason ? ` — ${row.blockReason}` : ""}
+                  <span>
+                    {row.title ?? row.id}{row.parentID ? " (child)" : ""}{row.alreadyImported ? " — Already imported" : ""}
+                    {row.blockReason ? ` — ${row.blockReason}` : ""}
+                  </span>
                 </label>
               </li>
             ))}
           </ul>
-          {session && !session.alreadyImported ? (
-            <label>
-              Project
-              <select
-                value={chosenProjectId}
-                onChange={(event) => setProjectOverride(event.target.value)}
-                disabled={busy || Boolean(session.parentProjectId)}
-              >
-                <option value="">Choose a project</option>
-                {projects.map((project) => (
-                  <option key={project.id} value={project.id}>{project.name}</option>
-                ))}
-              </select>
-            </label>
-          ) : null}
-          {sessions.length > 0 && !session ? <p>Select at least one session to open.</p> : null}
-          <button
-            type="button"
-            className="oc-settings__btn"
-            onClick={() => void openSelected()}
-            disabled={busy || !session}
-          >
-            {selectedSessions.length > 1 ? "Open first selected" : "Open selected"}
-          </button>
-          {error ? <p role="alert">{error}</p> : null}
+          <div className="oc-import__actions">
+            {session && !session.alreadyImported ? (
+              <label className="oc-settings__field">
+                Project
+                <select
+                  value={chosenProjectId}
+                  onChange={(event) => setProjectOverride(event.target.value)}
+                  disabled={busy || Boolean(session.parentProjectId)}
+                >
+                  <option value="">Choose a project</option>
+                  {projects.map((project) => (
+                    <option key={project.id} value={project.id}>{project.name}</option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {loaded && sessions.length > 0 && !session ? <p>Select at least one session to open.</p> : null}
+            {session && !session.alreadyImported && !chosenProjectId ? <p>Choose a project to import this session.</p> : null}
+            <button
+              type="button"
+              className="oc-settings__btn"
+              onClick={() => void openSelected()}
+              disabled={busy || !session || (!session.alreadyImported && !chosenProjectId)}
+            >
+              {selectedSessions.length > 1 ? "Open first selected" : "Open selected"}
+            </button>
+            {error ? <p role="alert">{error}</p> : null}
+          </div>
         </div>
       ) : null}
     </div>
