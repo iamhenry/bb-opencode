@@ -11,15 +11,15 @@ export function classifyImportRow(args: {
   importedIds: ReadonlySet<string>;
 }): { blocked: boolean; blockReason: ImportBlockReason; alreadyImported: boolean } {
   const alreadyImported = args.importedIds.has(args.id);
-  const missing = !args.directory;
+  if (alreadyImported) {
+    return { blocked: false, blockReason: "already-imported", alreadyImported };
+  }
+  const missing = !args.directory?.trim();
   if (args.running) {
     return { blocked: true, blockReason: "running", alreadyImported };
   }
   if (missing) {
     return { blocked: true, blockReason: "missing-directory", alreadyImported };
-  }
-  if (alreadyImported) {
-    return { blocked: true, blockReason: "already-imported", alreadyImported };
   }
   return { blocked: false, blockReason: null, alreadyImported: false };
 }

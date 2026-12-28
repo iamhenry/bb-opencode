@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { classifyImportRow } from "../src/import-row.js";
 
 describe("import row classification", () => {
-  it("blocks already imported ids (ISC-43)", () => {
+  it("allows reopening already imported ids", () => {
     expect(
       classifyImportRow({
         id: "s",
@@ -10,7 +10,7 @@ describe("import row classification", () => {
         running: false,
         importedIds: new Set(["s"]),
       }),
-    ).toMatchObject({ blocked: true, blockReason: "already-imported" });
+    ).toMatchObject({ blocked: false, blockReason: "already-imported" });
   });
 
   it("blocks running sessions (ISC-44)", () => {

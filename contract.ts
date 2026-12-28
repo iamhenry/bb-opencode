@@ -65,6 +65,12 @@ const mutationOutput = z
   })
   .strict();
 
+const discoveryFailure = z.object({
+  ok: z.literal(false),
+  code: z.enum(["running", "missing_directory", "service_error"]),
+  error: z.string(),
+}).strict();
+
 export const hostContract = defineRpcContract({
   probe: {
     input: z.object({}).strict(),
@@ -81,6 +87,7 @@ export const hostContract = defineRpcContract({
   listSessions: {
     input: z.object({
       parentSessionId: z.string().min(1).optional(),
+      requireAvailable: z.boolean().optional(),
     }).strict(),
     output: z.object({
       sessions: z.array(
@@ -94,10 +101,13 @@ export const hostContract = defineRpcContract({
           })
           .strict(),
       ),
-    }).strict(),
+    }).strict().or(discoveryFailure),
   },
   sessionSnapshot: {
-    input: z.object({ sessionId: z.string().min(1) }).strict(),
+    input: z.object({
+      sessionId: z.string().min(1),
+      requireIdleDirectory: z.boolean().optional(),
+    }).strict(),
     output: z
       .object({
         id: z.string(),
@@ -120,7 +130,7 @@ export const hostContract = defineRpcContract({
           ])
           .nullable(),
       })
-      .strict(),
+      .strict().or(discoveryFailure),
   },
   settleSession: {
     input: z.object({ sessionId: z.string().min(1) }).strict(),
@@ -331,6 +341,11 @@ export const rpcContract = defineRpcContract({
     output: z
       .object({
         hostId: z.string().nullable(),
+        projects: z.array(z.object({
+          id: z.string(),
+          name: z.string(),
+          paths: z.array(z.string()),
+        }).strict()),
         sessions: z.array(
           z
             .object({
@@ -360,12 +375,9 @@ export const rpcContract = defineRpcContract({
   openImported: {
     input: z
       .object({
-        projectId: z.string().min(1),
+        projectId: z.string().min(1).optional(),
         hostId: z.string().min(1),
         sessionId: z.string().min(1),
-        prompt: z.string().min(1),
-        environment: z.unknown(),
-        model: z.string().optional(),
       })
       .strict(),
     output: z.object({ threadId: z.string() }).strict(),
@@ -439,7 +451,8 @@ export const rpcContract = defineRpcContract({
   openTaskChild: {
     input: z
       .object({
-        projectId: z.string().min(1),
+        // Legacy callers may send this; the parent thread's project is authoritative.
+        projectId: z.string().min(1).optional(),
         parentThreadId: z.string().min(1),
         sessionId: z.string().min(1),
       })
