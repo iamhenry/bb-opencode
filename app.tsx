@@ -12,6 +12,7 @@ import { mountRevertTimeline } from "./src/app/revert-timeline.js";
 import { mountPermissionModeWatch } from "./src/app/permission-mode-watch.js";
 import { mountRunChips } from "./src/app/run-chip.js";
 import { SettingsSection } from "./src/app/settings-section.js";
+import { TaskChildrenPanel } from "./src/app/task-children-panel.js";
 import { PROVIDER_ID } from "./src/identity.js";
 import "./src/app/composer-agent.css";
 import "./src/app/run-chip.css";
@@ -83,5 +84,10 @@ export default definePluginApp((app) => {
     title: "OpenCode",
     description: "Runs your threads with OpenCode. Restart it here after config changes.",
     component: SettingsSection,
+  });
+  app.slots.threadPanelAction({
+    id: "opencode-task-children",
+    title: "OpenCode Tasks",
+    component: TaskChildrenPanel,
   });
 });

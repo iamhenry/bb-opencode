@@ -10,6 +10,7 @@ import { resolveOpenCodeNativeRoots } from "./src/native-roots.js";
 import {
   handleListAgents,
   handleListCommands,
+  discoveryResult,
   handleListMessageMeta,
   handleListSessions,
   handleLogs,
@@ -69,16 +70,18 @@ export default experimental_defineHostEntry({
       return handleReload(context.experimental_paths.dataDir);
     },
     async listSessions(input, context) {
-      return handleListSessions(
+      return discoveryResult(() => handleListSessions(
         context.experimental_paths.dataDir,
         input.parentSessionId,
-      );
+        input.requireAvailable,
+      ));
     },
     async sessionSnapshot(input, context) {
-      return handleSessionSnapshot(
+      return discoveryResult(() => handleSessionSnapshot(
         context.experimental_paths.dataDir,
         input.sessionId,
-      );
+        input.requireIdleDirectory,
+      ));
     },
     async settleSession(input, context) {
       return handleSettleSession(
