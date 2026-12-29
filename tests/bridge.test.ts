@@ -15,6 +15,7 @@ import { createFakeOpenCode, type FakeOpenCode } from "./fake-opencode.js";
 import { isDefaultOpenCodeTitle } from "../src/session-title.js";
 import { TASK_CHILD_BIND_TEXT } from "../src/task-thread.js";
 import { writeLivePermissionMode } from "../src/permission-mode-live.js";
+import { IMPORT_COMPLETION, IMPORT_INPUT } from "../src/import-input.js";
 
 const fullOptions = {
   permissionMode: "full",
@@ -4087,6 +4088,96 @@ describe("provider bridge", () => {
     });
     expect(kinds).toContain("turn.open");
     expect(fake.calls.prompt).toBe(0);
+  });
+
+  it("imports child history without sending a model prompt", async () => {
+    const fake = installFake();
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a", parentID: "parent" });
+    fake.messages.set("child", [
+      { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "original question" }] },
+      { info: { id: "a1", role: "assistant" }, parts: [{ id: "t1", type: "text", text: "original answer" }] },
+      { info: { id: "u2", role: "user" }, parts: [{ type: "text", text: "second question" }] },
+    ]);
+    send({ id: "start", method: "thread/start", params: sessionParams({
+      input: [{ type: "text", text: "must not send", mentions: [] }],
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "child", importOnly: true } },
+    }) });
+    await flush();
+    expect(fake.calls.create).toBe(0);
+    expect(fake.calls.prompt).toBe(0);
+    const deltas = messages.flatMap((message) => message.method === "thread/delta"
+      ? ((message.params as { deltas?: Array<{ kind: string; text?: string }> }).deltas ?? []) : []);
+    expect(deltas.filter((delta) => delta.kind === "input.provider").map((delta) => delta.text)).toEqual(["original question", "second question"]);
+    expect(JSON.stringify(deltas)).toContain("original answer");
+  });
+
+  it("retries interrupted history replay on the same thread without prompting", async () => {
+    const fake = installFake();
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a", parentID: "parent" });
+    fake.messages.set("child", [
+      { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "original question" }] },
+    ]);
+    const readMessages = fake.client.sessionMessages;
+    fake.client.sessionMessages = async () => { throw new Error("Temporary history error"); };
+    const input = [{ type: "text", text: IMPORT_INPUT, mentions: [], visibility: "agent-only" }];
+    const options = { ...fullOptions, providerOptions: { adoptSessionId: "child", importOnly: true } };
+    send({ id: "start", method: "thread/start", params: sessionParams({ input, options }) });
+    await flush();
+    expect(turnBoundaries()).toContainEqual(expect.objectContaining({ status: "failed" }));
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ extensionKind: IMPORT_COMPLETION }));
+
+    fake.client.sessionMessages = readMessages;
+    messages.length = 0;
+    send({ id: "retry", method: "turn/start", params: turnParams({
+      providerThreadId: "child", input, options,
+    }) });
+    await flush();
+    expect(threadDeltas()).toContainEqual({ kind: "input.provider", text: "original question" });
+    expect(threadDeltas()).toContainEqual({
+      kind: "extension.state", extensionKind: IMPORT_COMPLETION, payload: { sessionId: "child" },
+    });
+    expect(fake.calls.create).toBe(0);
+    expect(fake.calls.prompt + fake.calls.promptAsync).toBe(0);
+  });
+
+  it("does not replay an imported timeline again when bb resumes before the bootstrap turn", async () => {
+    const fake = installFake();
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+    fake.messages.set("child", [
+      { info: { id: "u1", role: "user" }, parts: [{ type: "text", text: "original question" }] },
+    ]);
+    const input = [{ type: "text", text: IMPORT_INPUT, mentions: [], visibility: "agent-only" }];
+    const options = { ...fullOptions, providerOptions: { adoptSessionId: "child", importOnly: true } };
+    send({ id: "start", method: "thread/start", params: sessionParams({ input: undefined, options }) });
+    await flush();
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ extensionKind: IMPORT_COMPLETION }));
+    send({ id: "resume", method: "thread/resume", params: sessionParams({ providerThreadId: "child" }) });
+    await flush();
+    send({ id: "bootstrap", method: "turn/start", params: turnParams({ providerThreadId: "child", input, options }) });
+    await flush();
+    expect(threadDeltas().filter((delta) => delta.kind === "input.provider")).toEqual([
+      { kind: "input.provider", text: "original question" },
+    ]);
+    expect(fake.calls.prompt + fake.calls.promptAsync).toBe(0);
+  });
+
+  it("rejects an import bootstrap without its authorized session options", async () => {
+    const fake = installFake();
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+    send({ id: "start", method: "thread/start", params: sessionParams({
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "child" } },
+    }) });
+    await flush();
+    messages.length = 0;
+    send({ id: "retry", method: "turn/start", params: turnParams({
+      providerThreadId: "child",
+      input: [{ type: "text", text: IMPORT_INPUT, mentions: [], visibility: "agent-only" }],
+      options: fullOptions,
+    }) });
+    await flush();
+    expect(turnBoundaries()).toContainEqual(expect.objectContaining({ status: "failed" }));
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ extensionKind: IMPORT_COMPLETION }));
+    expect(fake.calls.prompt + fake.calls.promptAsync).toBe(0);
   });
 
   it("re-hydrating a Task child shows its prompt once and keeps later turns", async () => {
