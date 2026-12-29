@@ -31,10 +31,12 @@ describe("V2 session translation", () => {
 describe("V2 event translation", () => {
   it("streams assistant text under a stable per-message id", () => {
     const out = translate([
+      { type: "session.text.started", data: { sessionID: ses, assistantMessageID: mid, ordinal: 0 } },
       { type: "session.text.delta", data: { sessionID: ses, assistantMessageID: mid, ordinal: 0, delta: "hi" } },
       { type: "session.text.ended", data: { sessionID: ses, assistantMessageID: mid, ordinal: 0, text: "hi" } },
     ]);
     expect(out).toEqual([
+      { type: "session.next.text.started", properties: { sessionID: ses, textID: `${mid}:t0` } },
       { type: "session.next.text.delta", properties: { sessionID: ses, textID: `${mid}:t0`, delta: "hi" } },
       { type: "session.next.text.ended", properties: { sessionID: ses, textID: `${mid}:t0`, text: "hi" } },
     ]);
@@ -75,12 +77,22 @@ describe("V2 event translation", () => {
     });
   });
 
-  it("fails the turn with OpenCode's message and then idles", () => {
+  it("preserves a terminal failure for correlation with session history", () => {
     const out = translate([
       { type: "session.execution.failed", data: { sessionID: ses, error: { message: "The usage limit has been reached" } } },
     ]);
-    expect(out.map((event) => event.type)).toEqual(["session.error", "session.idle"]);
+    expect(out.map((event) => event.type)).toEqual(["session.recovery.terminal"]);
     expect(JSON.stringify(out[0])).toContain("The usage limit has been reached");
+  });
+
+  it("preserves the typed terminal HTTP status without copying the response body", () => {
+    const [event] = translate([
+      { type: "session.execution.failed", data: { sessionID: ses, error: {
+        type: "provider.internal", status: 503, message: "unavailable", response: { body: "private response" },
+      } } },
+    ]);
+    expect(event.properties).toMatchObject({ error: { name: "provider.internal", data: { status: 503 } } });
+    expect(JSON.stringify(event)).not.toContain("private response");
   });
 
   it("turns a question form into a question with its field key", () => {

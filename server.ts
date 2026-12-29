@@ -31,6 +31,7 @@ import {
 } from "./src/pending-adopt.js";
 import { classifyImportRow } from "./src/import-row.js";
 import { listAgentMentions, mentionResolveContext } from "./src/mentions.js";
+import { parseRecoveryTimeout } from "./src/recovery-timeout.js";
 import {
   isPromptDerivedTitle,
   persistPublishedOpenCodeTitle,
@@ -95,6 +96,7 @@ const nextAdopts = createNextAdoptStore();
 const nextAgents = createNextAgentStore();
 const seenThreadIds = new Set<string>();
 const DEFAULT_AGENT_KEY = "default-agent";
+const RECOVERY_TIMEOUT_KEY = "recovery-timeout-seconds";
 const taskPollTimers = ((globalThis as {
   __ocTaskPollTimers?: Set<ReturnType<typeof setInterval>>;
 }).__ocTaskPollTimers ??= new Set());
@@ -106,6 +108,26 @@ export default async function plugin(bb: BbPluginApi) {
     typeof storedAgent === "string" && storedAgent.trim()
       ? storedAgent.trim()
       : "build";
+  const storedTimeout = await bb.storage.kv.get<unknown>(RECOVERY_TIMEOUT_KEY);
+  let recoveryTimeout = typeof storedTimeout === "string" ? storedTimeout : "";
+  try { parseRecoveryTimeout(recoveryTimeout); } catch { recoveryTimeout = ""; }
+  let timeoutSync = Promise.resolve();
+  async function publishRecoveryTimeout(): Promise<string[]> {
+    const hosts = await bb.sdk.hosts.list();
+    const failed = await Promise.all(hosts.map(async ({ id }) => {
+      try {
+        await host.call("setRecoveryTimeout", { seconds: recoveryTimeout }, { hostId: id });
+        return null;
+      } catch {
+        bb.log.warn(`recovery timeout update unavailable host=${id}`);
+        return id;
+      }
+    }));
+    return failed.filter((id): id is string => id !== null);
+  }
+  if (recoveryTimeout !== "") {
+    timeoutSync = publishRecoveryTimeout().then(() => undefined).catch(() => bb.log.warn("recovery timeout host sync unavailable"));
+  }
   bb.providers.register({
     id: PROVIDER_ID,
     displayName: PROVIDER_DISPLAY_NAME,
@@ -167,6 +189,7 @@ export default async function plugin(bb: BbPluginApi) {
       return {
         ...(picked ? { agent } : {}),
         defaultAgent: agent,
+        recoveryTimeoutSeconds: recoveryTimeout,
         ...(adopt
           ? {
               adoptSessionId: adopt.opencodeSessionId,
@@ -191,6 +214,21 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.rpc.register(rpcContract, {
+    async recoveryTimeout() {
+      return { seconds: recoveryTimeout };
+    },
+    async setRecoveryTimeout({ seconds }) {
+      parseRecoveryTimeout(seconds);
+      const update = timeoutSync.then(async () => {
+        await bb.storage.kv.set(RECOVERY_TIMEOUT_KEY, seconds);
+        recoveryTimeout = seconds;
+        const failed = await publishRecoveryTimeout().catch(() => ["unknown"]);
+        if (failed.length) throw new Error("Saved, but the timeout could not be applied to every host. Reconnect the host and save again.");
+      });
+      timeoutSync = update.catch(() => undefined);
+      await update;
+      return { seconds };
+    },
     async defaultAgent() {
       const hostId = await firstHostId(bb);
       if (!hostId) {
@@ -305,17 +343,7 @@ export default async function plugin(bb: BbPluginApi) {
           after,
         });
         if (!disk.ok) return disk;
-        const activated = await host.call("restartToApply", {}, {
-          hostId: selected.hostId,
-        });
-        if (activated.ok) {
-          return { ...activated, pendingRestart: false };
-        }
-        return {
-          ...disk,
-          pendingRestart: true,
-          error: activated.error ?? "Installed—restart pending",
-        };
+        return { ...disk, pendingRestart: after.runningVersion !== disk.diskVersion };
       } catch (error) {
         return {
           ok: false,

@@ -49,14 +49,20 @@ Pick **OpenCode** and use it like Claude-in-BB.
 
 **Auth and health**
 - `opencode auth` on this machine, then send again.
-- Tools → OpenCode: binary, version, attach state, port. Reload restarts the shared service only when no OpenCode session is running. CLI below. Override the binary with `OPENCODE_BIN`.
+- Tools → OpenCode shows the binary, version, connection status and port. Choose **Reload OpenCode** to review the warning, then **Confirm reload** or **Cancel**. Reload disconnects every client on the host. BB blocks the restart if a session is busy, the status is unknown or the server changes during the check. Override the binary with `OPENCODE_BIN`.
 
 ## What is left out
 
 Still true from V1, plus a few later cuts.
 
 - Not the ACP guest. No migration of `acp-opencode` threads.
-- OpenCode CLI updates: BB’s own footer update pill and Settings → Updates show OpenCode when a newer 2.x exists and run `opencode upgrade` on the enrolled host, even while chats run. After a successful install the server restarts to apply it when no session is busy; if one is busy the restart is skipped, Tools → OpenCode shows the pending version, and Reload applies it once no session is busy. No login or account quota from BB. No `bb opencode restart`.
+- If OpenCode stops responding, BB checks the registered process before starting a server. Concurrent callers share one startup attempt. BB leaves the process running if it cannot verify that the process has exited.
+- During an active task, BB shows a warning after 15 seconds offline. It retries the connection at increasing intervals, up to 10 seconds apart. When OpenCode comes back, BB reconnects to the current port and resumes listening for events without resending your prompt. An idle bridge pauses after eight failed attempts and checks again on your next request.
+- During recovery, the bridge keeps an attached Task child open and rejects another turn while that child is active. It restores a missed result only when it can match the child's input and terminal history. If evidence is missing or newer input conflicts, check the OpenCode session before continuing. A recovered Task's delegation close and child turn boundary are bridge events; BB controls parent notifications and their policy.
+- **Recovery timeout (seconds)** controls how long BB waits for unresolved work. Leave it blank for unlimited waiting, enter a positive whole number for a deadline, or enter `0` to stop waiting on connection loss. OpenCode can keep running after the deadline. Check the original session, then send a new visible message to continue. BB marks both manual and scheduled retries as agent-only, so the bridge blocks both after expiry. It accepts a new message once it can verify that the task ended and the session is idle.
+- BB's provider bridge does not identify an incoming turn as an automatic retry, a Workflow, an Automation, or a fresh request. The bridge checks ownership for an existing session, but cannot verify BB's scheduler, worker count, or parent notification delivery. It cannot stop a scheduler from creating a separate thread and session. The Task auto-binding handoff also matches new threads by project, so concurrent unrelated thread creation or an ambiguous spawn acknowledgement can leave ownership uncertain.
+- BB keeps answers and permission decisions in memory during a disconnect. If a reply loses its acknowledgement, BB checks whether OpenCode still lists the request before retrying. Closing the bridge clears the queue. If a slash command loses its acknowledgement, check the OpenCode session before running it again. BB cannot tell which client ran a command from the session history alone.
+- To update the OpenCode CLI on the enrolled host, use the footer update pill or Settings → Updates. You can install the update during a chat. To apply it to a running server, wait for all sessions to finish and choose Tools → OpenCode → Reload OpenCode. Use the same command if you need BB’s background subagent hook on a server that started without it.
 - No service tiers. No thread archive.
 - No auto-import. No header “Open Task”. No custom Task card.
 - Agent picker does not list subagents. Changing the chip does not interrupt the current turn.

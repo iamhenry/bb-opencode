@@ -66,6 +66,10 @@ const mutationOutput = z
   .strict();
 
 export const hostContract = defineRpcContract({
+  setRecoveryTimeout: {
+    input: z.object({ seconds: z.string() }).strict(),
+    output: z.object({ ok: z.boolean() }).strict(),
+  },
   probe: {
     input: z.object({}).strict(),
     output: probeOutput,
@@ -238,6 +242,14 @@ export const hostContract = defineRpcContract({
 });
 
 export const rpcContract = defineRpcContract({
+  recoveryTimeout: {
+    input: z.null(),
+    output: z.object({ seconds: z.string() }).strict(),
+  },
+  setRecoveryTimeout: {
+    input: z.object({ seconds: z.string() }).strict(),
+    output: z.object({ seconds: z.string() }).strict(),
+  },
   defaultAgent: {
     input: z.null(),
     output: z

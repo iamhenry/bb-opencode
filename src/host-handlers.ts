@@ -82,7 +82,9 @@ export async function handleReload(
     }
     try {
       const info = await serviceInfo();
-      if (!info) return { ok: false, error: "OpenCode service is not running" };
+      if (!info) {
+        return { ok: false, error: "OpenCode is unavailable. BB could not verify that sessions are idle. Try again when the server responds." };
+      }
       const idle = await bbSessionsIdle(info.url);
       if (idle !== true) {
         return {
@@ -92,6 +94,10 @@ export async function handleReload(
               ? "OpenCode sessions are busy"
               : "BB session idleness is unknown",
         };
+      }
+      const current = await serviceInfo();
+      if (!current || !current.pid || current.pid !== info.pid || current.url !== info.url) {
+        return { ok: false, error: "The OpenCode service changed during the check. Review its status before reloading." };
       }
       await restartService(resolveOpenCodeBinary() ?? "opencode");
       return { ok: true, error: null };

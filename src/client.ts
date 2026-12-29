@@ -1,4 +1,5 @@
 import { OpenCode } from "@opencode/client";
+import { randomUUID } from "node:crypto";
 import { debugLog } from "./debug-log.js";
 import {
   createV2EventState,
@@ -54,6 +55,10 @@ export interface OpenCodeClient {
   sessionMessages(id: string, limit?: number, before?: string): Promise<
     Array<{ info: Record<string, unknown>; parts: Array<Record<string, unknown>> }>
   >;
+  /** Public durable log, when retained by this server; false means unknown. */
+  sessionLog?(id: string): Promise<{ retained: boolean; events: Array<{ id?: string; type: string; data?: Record<string, unknown> }> }>;
+  /** Pending inbox items only; an absent item is not proof of rejection. */
+  sessionInbox?(id: string): Promise<unknown[]>;
   prompt(
     id: string,
     body: Record<string, unknown>,
@@ -64,7 +69,7 @@ export interface OpenCodeClient {
     body: Record<string, unknown>,
     directory?: string,
   ): Promise<void>;
-  abort(id: string, directory?: string): Promise<void>;
+  abort(id: string, directory?: string): Promise<boolean>;
   revert(id: string, body: Record<string, unknown>): Promise<unknown>;
   unrevert(id: string): Promise<unknown>;
   revertCommit(id: string): Promise<void>;
@@ -131,6 +136,36 @@ export function directoryQuery(directory?: string): string {
 export const OPENCODE_SETUP_MS = 8_000;
 export const OPENCODE_REPLY_MS = 8_000;
 export const OPENCODE_PROMPT_MS = 30_000;
+const REJECTED_SESSION_REQUESTS = new Set([
+  "InvalidRequestError",
+  "UnauthorizedError",
+  "ConflictError",
+  "SessionNotFoundError",
+]);
+
+export function isRejectedSessionRequest(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as {
+    _tag?: string;
+    name?: string;
+    status?: number;
+    statusCode?: number;
+    cause?: { status?: number };
+  };
+  const status = failure.status ?? failure.statusCode ?? failure.cause?.status;
+  return REJECTED_SESSION_REQUESTS.has(failure._tag ?? failure.name ?? "") ||
+    (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429);
+}
+
+/** A transport or authentication failure is not proof that a session is gone. */
+export function isMissingSession(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as { _tag?: string; name?: string; status?: number; statusCode?: number; cause?: { status?: number; _tag?: string } };
+  return failure._tag === "SessionNotFoundError" || failure._tag === "Session.NotFoundError" ||
+    failure.name === "SessionNotFoundError" || failure.cause?._tag === "Session.NotFoundError" ||
+    (failure.status ?? failure.statusCode ?? failure.cause?.status) === 404;
+}
+
 const MODEL_CATALOG_WARMUP_RETRY_MS = 150;
 /** V2 rejects `limit` above 200 on message lists. */
 const MESSAGE_PAGE_MAX = 200;
@@ -158,11 +193,17 @@ async function withTimeout<T>(
 
 /** Service auth headers per base URL, recorded by process attach. */
 const endpointHeaders = new Map<string, Record<string, string>>();
+const endpointGenerations = new Map<string, number>();
+const clientGenerations = new WeakMap<OpenCodeClient, number>();
 
 export function rememberEndpointHeaders(
   url: string,
   headers: Record<string, string> | undefined,
 ): void {
+  const previous = endpointHeaders.get(url)?.authorization;
+  if (previous !== headers?.authorization) {
+    endpointGenerations.set(url, (endpointGenerations.get(url) ?? 0) + 1);
+  }
   if (headers) endpointHeaders.set(url, headers);
   else endpointHeaders.delete(url);
 }
@@ -317,43 +358,97 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
   }
 
   // V2 `compact` returns once queued; V1 callers expect it to return when done.
-  const compactWaiters = new Map<string, (error?: string) => void>();
-  function settleCompaction(event: Rec): void {
-    if (event.type !== "session.compaction.ended" && event.type !== "session.compaction.failed") return;
+  interface CompactWaiter {
+    id: string;
+    delivered: boolean;
+    responsePending: boolean;
+    buffered: Array<{ event: Rec; translated: ReturnType<typeof translateV2Event> }>;
+    timedOut: boolean;
+    outcome?: { error?: string };
+    resolve: (error?: string) => void;
+  }
+  const compactWaiters = new Map<string, CompactWaiter>();
+  const handlers = new Map<(event: { type: string; properties?: unknown }) => void, number>();
+  function emit(event: { type: string; properties?: unknown }): void {
+    for (const handler of [...handlers.keys()]) {
+      try {
+        handler(event);
+      } catch {
+        /* handler errors are the bridge's */
+      }
+    }
+  }
+  function observeCompaction(event: Rec): (() => void) | undefined {
     const data = (event.data ?? {}) as Rec;
     const waiter = compactWaiters.get(String(data.sessionID));
-    if (!waiter) return;
+    if (!waiter) return undefined;
+    if (event.type === "session.inbox.delivered" && data.inboxID === waiter.id) waiter.delivered = true;
+    if (event.type === "session.compaction.started" && data.reason === "manual" && data.inputID === waiter.id) waiter.delivered = true;
+    if (event.type === "session.compaction.ended" || event.type === "session.compaction.failed") {
+      if (data.reason !== "manual" || !waiter.delivered || (data.inputID && data.inputID !== waiter.id)) return undefined;
+      waiter.outcome = {
+        ...(event.type === "session.compaction.failed"
+          ? { error: String((data.error as Rec)?.message ?? data.error ?? "Compaction failed") }
+          : {}),
+      };
+      return undefined;
+    }
+    if (!waiter.delivered || ![
+      "session.execution.succeeded",
+      "session.execution.failed",
+      "session.execution.interrupted",
+    ].includes(String(event.type))) return undefined;
     compactWaiters.delete(String(data.sessionID));
-    waiter(event.type === "session.compaction.failed" ? String((data.error as Rec)?.message ?? data.error ?? "Compaction failed") : undefined);
+    const error = event.type === "session.execution.failed"
+      ? String((data.error as Rec)?.message ?? data.error ?? "Compaction execution failed")
+      : event.type === "session.execution.interrupted"
+        ? "Compaction execution interrupted"
+        : waiter.outcome?.error ?? (waiter.outcome ? undefined : "Compaction ended without an outcome");
+    return () => {
+      waiter.resolve(error);
+      if (waiter.timedOut) emit({ type: "bridge.compaction.recovered", properties: { sessionID: String(data.sessionID), error } });
+    };
+  }
+
+  function emitCompactionEvents(event: Rec, translated: ReturnType<typeof translateV2Event>): void {
+    const finishCompact = observeCompaction(event);
+    for (const delta of translated) {
+      emit(finishCompact
+        ? { ...delta, properties: { ...(delta.properties as Rec), compactTerminal: true } }
+        : delta);
+    }
+    finishCompact?.();
   }
 
   // One V2 event stream per client, fanned out to every distinct handler.
-  const handlers = new Map<(event: { type: string; properties?: unknown }) => void, number>();
   let stream: AbortController | undefined;
   function startStream(): void {
     if (stream) return;
     const controller = new AbortController();
     stream = controller;
     const state = createV2EventState();
-    const emit = (event: { type: string; properties?: unknown }) => {
-      for (const handler of [...handlers.keys()]) {
-        try {
-          handler(event);
-        } catch {
-          /* handler errors are the bridge's */
-        }
-      }
-    };
     void (async () => {
       try {
         for await (const event of sdk.event.subscribe({ signal: controller.signal } as never)) {
-          settleCompaction(event as unknown as Rec);
-          for (const translated of translateV2Event(state, event)) emit(translated);
+          // A buffered event from the previous stream can outlive unsubscribe.
+          if (controller.signal.aborted || stream !== controller) break;
+          const raw = event as unknown as Rec;
+          const eventData = raw.data as Rec | undefined;
+          const waiter = compactWaiters.get(String(eventData?.sessionID));
+          const translated = translateV2Event(state, event);
+          if (waiter?.responsePending && waiter.buffered.length < 256 &&
+              /^(session\.inbox\.delivered|session\.compaction\.(started|ended|failed)|session\.execution\.(succeeded|failed|interrupted))$/.test(String(raw.type))) {
+            // The returned inbox ID can differ. Keep candidate terminals off
+            // the bridge until they can be classified against that ID.
+            waiter.buffered.push({ event: raw, translated });
+          } else {
+            emitCompactionEvents(raw, translated);
+          }
         }
         if (!controller.signal.aborted) emit({ type: "server.disconnected" });
-      } catch (error) {
+      } catch {
         if (!controller.signal.aborted) {
-          debugLog(`sse error ${String(error)}`);
+          debugLog("sse error");
           emit({ type: "server.disconnected" });
         }
       } finally {
@@ -442,6 +537,28 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       }
       return limit === undefined ? converted : converted.slice(-limit);
     },
+    async sessionLog(id) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), OPENCODE_SETUP_MS);
+      try {
+        const events: Array<{ id?: string; type: string; data?: Record<string, unknown> }> = [];
+        let synced = false;
+        for await (const event of sdk.session.log({ sessionID: id, follow: false }, { signal: controller.signal })) {
+          if (event.type === "log.synced") { synced = true; break; }
+          const raw = event as unknown as { id?: string; type: string; data?: Record<string, unknown> };
+          events.push({ id: raw.id, type: raw.type, data: raw.data });
+        }
+        return { retained: synced && events.length > 0, events };
+      } finally {
+        clearTimeout(timeout);
+        controller.abort();
+      }
+    },
+    async sessionInbox(id) {
+      const items = await withTimeout(sdk.session.inbox.list({ sessionID: id } as never), OPENCODE_SETUP_MS, "session.inbox.list");
+      if (!Array.isArray(items)) throw new Error("Invalid inbox list");
+      return items.map((item) => ({ id: item.id, type: item.type, delivery: item.delivery }));
+    },
     async prompt(id, body) {
       await send(id, body, "steer");
       return {};
@@ -452,7 +569,8 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       await withTimeout(send(id, body, delivery), OPENCODE_PROMPT_MS, "session.prompt");
     },
     async abort(id) {
-      await withTimeout(sdk.session.interrupt({ sessionID: id }), OPENCODE_REPLY_MS, "session.interrupt");
+      const result = await withTimeout(sdk.session.interrupt({ sessionID: id }), OPENCODE_REPLY_MS, "session.interrupt");
+      return result.interrupted;
     },
     async revert(id, body) {
       const messageID = typeof body.messageID === "string" ? body.messageID : "";
@@ -547,11 +665,11 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
         model: body.model,
         variant: body.variant,
       });
-      await sdk.session.command({
+      await withTimeout(sdk.session.command({
         sessionID: id,
         name: body.command,
         text: body.arguments ?? "",
-      } as never);
+      } as never), OPENCODE_PROMPT_MS, "session.command");
       return {};
     },
     async replyPermission({ requestID, sessionID, reply }) {
@@ -568,17 +686,18 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
         const list = Array.isArray(result) ? result : (result.data ?? []);
         return list.map(v1PermissionAsk);
       }
-      const list = (await sdk.permission.list({ sessionID })) as unknown as unknown[];
-      return (Array.isArray(list) ? list : []).map(v1PermissionAsk);
+      const list = await withTimeout(sdk.permission.list({ sessionID }), OPENCODE_SETUP_MS, "permission.list");
+      if (!Array.isArray(list)) throw new Error("Invalid permission list");
+      return list.map(v1PermissionAsk);
     },
     async replyQuestion({ requestID, sessionID, answers }) {
       if (!answers) {
-        await sdk.session.form.cancel({ sessionID, formID: requestID } as never);
+        await withTimeout(sdk.session.form.cancel({ sessionID, formID: requestID } as never), OPENCODE_REPLY_MS, "form.cancel");
         return;
       }
       let fields = questionFields.get(requestID);
       if (!fields) {
-        const detail = (await sdk.session.form.get({ sessionID, formID: requestID } as never)) as unknown as Rec;
+        const detail = await withTimeout(sdk.session.form.get({ sessionID, formID: requestID } as never), OPENCODE_SETUP_MS, "form.get") as unknown as Rec;
         fields = (Array.isArray(detail.fields) ? detail.fields : []).map((f) => ({
           key: String((f as Rec).key),
           type: String((f as Rec).type),
@@ -598,12 +717,13 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       questionFields.delete(requestID);
     },
     async rejectQuestion({ requestID, sessionID }) {
-      await sdk.session.form.cancel({ sessionID, formID: requestID } as never);
+      await withTimeout(sdk.session.form.cancel({ sessionID, formID: requestID } as never), OPENCODE_REPLY_MS, "form.cancel");
       questionFields.delete(requestID);
     },
     async listPendingQuestions(sessionID) {
-      const forms = (await sdk.session.form.list({ sessionID })) as unknown as unknown[];
-      return (Array.isArray(forms) ? forms : []).flatMap((form) => {
+      const forms = await withTimeout(sdk.session.form.list({ sessionID }), OPENCODE_SETUP_MS, "form.list");
+      if (!Array.isArray(forms)) throw new Error("Invalid form list");
+      return forms.flatMap((form) => {
         const ask = v1QuestionAsk(form);
         if (!ask) return [];
         questionFields.set(String(ask.id), ask._fields as Array<{ key: string; type: string }>);
@@ -615,18 +735,62 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
     },
     async sessionIsRunning(id) {
       const active = await withTimeout(sdk.session.active(), OPENCODE_SETUP_MS, "session.active");
-      return Boolean(active && typeof active === "object" && id in active);
+      if (!active || typeof active !== "object" || Array.isArray(active)) {
+        throw new Error("OpenCode session.active returned an invalid response");
+      }
+      return id in active;
     },
     async summarize(id) {
       startStream();
-      const done = new Promise<void>((resolve, reject) => {
-        compactWaiters.set(id, (error) => (error ? reject(new Error(error)) : resolve()));
+      if (compactWaiters.has(id)) throw new Error("A compact is already running");
+      let waiter!: CompactWaiter;
+      const done = new Promise<string | undefined>((resolve) => {
+        waiter = {
+          id: `msg_${randomUUID().replaceAll("-", "")}`,
+          delivered: false,
+          responsePending: true,
+          buffered: [],
+          timedOut: false,
+          resolve,
+        };
+        compactWaiters.set(id, waiter);
       });
+      let uncertain = false;
       try {
-        await withTimeout(sdk.session.compact({ sessionID: id }), OPENCODE_REPLY_MS, "session.compact");
-        await withTimeout(done, 10 * 60_000, "session.compaction");
+        try {
+          const entry = await withTimeout(sdk.session.compact({ sessionID: id, id: waiter.id }), OPENCODE_REPLY_MS, "session.compact");
+          // The service can coalesce queued compactions and return the existing ID.
+          // If its delivery was already observed, we cannot safely reconstruct it;
+          // the bounded timeout below keeps handoff blocked rather than guessing.
+          if (entry?.id && entry.id !== waiter.id) {
+            waiter.id = entry.id;
+            waiter.delivered = false;
+            waiter.outcome = undefined;
+          }
+        } catch (error) {
+          if (isRejectedSessionRequest(error)) {
+            compactWaiters.delete(id);
+            for (const { translated } of waiter.buffered) translated.forEach(emit);
+            throw error;
+          }
+          // A lost response does not imply the durable inbox entry was rejected.
+          uncertain = true;
+        }
+        waiter.responsePending = false;
+        for (const { event, translated } of waiter.buffered) emitCompactionEvents(event, translated);
+        waiter.buffered = [];
+        const error = await withTimeout(done, 10 * 60_000, "session.compaction");
+        uncertain = false;
+        if (error) throw new Error(error);
+      } catch (error) {
+        if (error instanceof Error && error.message.startsWith("session.compaction timed out")) {
+          uncertain = true;
+          waiter.timedOut = true;
+          throw new Error(`Compaction outcome unknown; stop this turn before continuing: ${error.message}`);
+        }
+        throw error;
       } finally {
-        compactWaiters.delete(id);
+        if (!uncertain && compactWaiters.get(id) === waiter) compactWaiters.delete(id);
       }
       return true;
     },
@@ -657,8 +821,10 @@ export function acquireClient(
   url: string,
 ): OpenCodeClient {
   const existing = cache.get(url);
-  if (existing) return existing;
+  const generation = endpointGenerations.get(url) ?? 0;
+  if (existing && clientGenerations.get(existing) === generation) return existing;
   const created = factory(url);
+  clientGenerations.set(created, generation);
   cache.set(url, created);
   return created;
 }

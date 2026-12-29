@@ -9,6 +9,13 @@
 
 export type V1Event = { type: string; properties?: unknown };
 
+export type InterruptionReason = "user" | "superseded" | "inactivity";
+
+/** Only explicit string literals are terminal interruption reasons. */
+export function interruptionReason(value: unknown): InterruptionReason | undefined {
+  return value === "user" || value === "superseded" || value === "inactivity" ? value : undefined;
+}
+
 type Rec = Record<string, unknown>;
 
 const rec = (value: unknown): Rec =>
@@ -73,7 +80,11 @@ export function v1Error(error: unknown): Rec {
   return {
     name,
     message,
-    data: { message, ...(str(r.providerID) ? { providerID: r.providerID } : {}) },
+    data: {
+      message,
+      ...(str(r.providerID) ? { providerID: r.providerID } : {}),
+      ...(Number.isInteger(r.status) && Number(r.status) >= 100 && Number(r.status) <= 599 ? { status: r.status } : {}),
+    },
   };
 }
 
@@ -87,10 +98,11 @@ interface ToolState {
 export interface V2EventState {
   tools: Map<string, ToolState>;
   steps: Map<string, Rec>;
+  deliveries: Map<string, { sequence: number; inputId?: string }>;
 }
 
 export function createV2EventState(): V2EventState {
-  return { tools: new Map(), steps: new Map() };
+  return { tools: new Map(), steps: new Map(), deliveries: new Map() };
 }
 
 function toolPart(args: {
@@ -189,8 +201,24 @@ export function translateV2Event(state: V2EventState, event: unknown): V1Event[]
   const d = rec(e.data);
   const sessionID = str(d.sessionID);
   const mid = str(d.assistantMessageID);
+  const durable = rec(e.durable);
+  const sequence = sessionID && durable.aggregateID === sessionID && durable.version === 1 &&
+    Number.isSafeInteger(durable.seq) && Number(durable.seq) >= 0 ? Number(durable.seq) : undefined;
 
   switch (type) {
+    case "session.inbox.delivered": {
+      const inputId = str(d.inboxID);
+      if (!sessionID || sequence === undefined || !inputId?.startsWith("msg_") || inputId.length <= 4) return [];
+      const previous = state.deliveries.get(sessionID);
+      if (!previous || sequence > previous.sequence) state.deliveries.set(sessionID, { sequence, inputId });
+      else if (sequence === previous.sequence && previous.inputId !== inputId) state.deliveries.set(sessionID, { sequence });
+      if (state.deliveries.size > 200) state.deliveries.delete(state.deliveries.keys().next().value as string);
+      return [];
+    }
+    case "session.text.started":
+      return sessionID && mid
+        ? [{ type: "session.next.text.started", properties: { sessionID, textID: `${mid}:t${d.ordinal ?? 0}` } }]
+        : [];
     case "session.text.delta":
       if (!sessionID || !mid) return [];
       return [
@@ -272,27 +300,29 @@ export function translateV2Event(state: V2EventState, event: unknown): V1Event[]
       return sessionID
         ? [{ type: "session.status", properties: { sessionID, status: { type: "busy" } } }]
         : [];
+    case "session.synthetic":
+      return sessionID && rec(d.metadata).notice === "restart"
+        ? [{ type: "session.recovery.attempt", properties: { sessionID } }]
+        : [];
     case "session.execution.succeeded":
-      return sessionID ? [{ type: "session.idle", properties: { sessionID } }] : [];
+      return sessionID ? [{ type: "session.recovery.terminal", properties: { sessionID, outcome: "succeeded", eventId: e.id } }] : [];
     case "session.execution.failed":
       return sessionID
-        ? [
-            { type: "session.error", properties: { sessionID, error: v1Error(d.error) } },
-            { type: "session.idle", properties: { sessionID } },
-          ]
+        ? [{ type: "session.recovery.terminal", properties: { sessionID, outcome: "failed", eventId: e.id, error: v1Error(d.error) } }]
         : [];
     case "session.execution.interrupted":
+      if (sessionID && !interruptionReason(d.reason)) {
+        const delivery = state.deliveries.get(sessionID);
+        // A replay can arrive after a later input. Only comparable durable
+        // positions from the same session establish that it predates the input.
+        const eventId = str(e.id);
+        const staleBeforeInputId = d.reason === "shutdown" && eventId?.startsWith("evt_") && eventId.length > 4 &&
+          sequence !== undefined && delivery?.inputId && sequence < delivery.sequence ? delivery.inputId : undefined;
+        return [{ type: "session.recovery.interrupted", properties: { sessionID, reason: d.reason, eventId: e.id,
+          ...(staleBeforeInputId ? { staleBeforeInputId } : {}) } }];
+      }
       return sessionID
-        ? [
-            {
-              type: "session.error",
-              properties: {
-                sessionID,
-                error: { name: "MessageAbortedError", data: { message: "Stopped" } },
-              },
-            },
-            { type: "session.idle", properties: { sessionID } },
-          ]
+        ? [{ type: "session.recovery.terminal", properties: { sessionID, outcome: "interrupted", reason: d.reason, eventId: e.id } }]
         : [];
     case "session.retry.scheduled":
       return sessionID
@@ -401,6 +431,10 @@ export function v1Messages(sessionID: string, messages: readonly unknown[]): V1M
     const time = rec(m.time);
     if (m.type === "agent-switched" && str(m.agent)) agent = m.agent as string;
     if (m.type === "model-switched" && m.model) model = rec(m.model);
+    if (m.type === "idle") {
+      out.push({ info: { id, sessionID, role: "idle", outcome: m.outcome, ...(m.error ? { error: v1Error(m.error) } : {}) }, parts: [] });
+      continue;
+    }
     if (m.type === "user") {
       const files = Array.isArray(m.files) ? m.files.map(rec) : [];
       out.push({

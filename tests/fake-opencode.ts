@@ -44,7 +44,7 @@ export interface FakeOpenCode {
   }>;
   emit: (event: { type: string; properties?: unknown }) => void;
   promptImpl?: (id: string, body: Record<string, unknown>) => Promise<unknown>;
-  abortImpl?: (id: string, directory?: string) => Promise<void>;
+  abortImpl?: (id: string, directory?: string) => Promise<boolean>;
   revertImpl?: (id: string, body: Record<string, unknown>) => Promise<void>;
   lastAbort?: { id: string; directory?: string };
   lastPrompt?: { id: string; body: Record<string, unknown> };
@@ -154,6 +154,9 @@ export function createFakeOpenCode(): FakeOpenCode {
         }
         return limit === undefined ? messages : messages.slice(-limit);
       },
+      async sessionInbox() {
+        return [];
+      },
       async promptAsync(id, body) {
         fake.calls.promptAsync += 1;
         fake.lastPrompt = { id, body };
@@ -178,7 +181,7 @@ export function createFakeOpenCode(): FakeOpenCode {
       async abort(id, directory) {
         fake.calls.abort += 1;
         fake.lastAbort = { id, directory };
-        await fake.abortImpl?.(id, directory);
+        return fake.abortImpl ? fake.abortImpl(id, directory) : true;
       },
       async revert(id, body) {
         fake.calls.revert += 1;

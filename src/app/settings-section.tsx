@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "../../contract.js";
 import { ImportControl } from "./import-control.js";
@@ -45,9 +45,19 @@ export function SettingsSection() {
   const [defaultAgent, setDefaultAgent] = useState<DefaultAgent | null>(null);
   const [savingAgent, setSavingAgent] = useState(false);
   const [agentMessage, setAgentMessage] = useState<string | null>(null);
+  const [timeoutSeconds, setTimeoutSeconds] = useState("");
+  const [timeoutLoaded, setTimeoutLoaded] = useState(false);
+  const [timeoutMessage, setTimeoutMessage] = useState<string | null>(null);
+  const [savingTimeout, setSavingTimeout] = useState(false);
   const [reloading, setReloading] = useState(false);
   const [updating, setUpdating] = useState(false);
   const [reloadMessage, setReloadMessage] = useState<string | null>(null);
+  const [confirmingReload, setConfirmingReload] = useState(false);
+  const reloadConfirmationOpen = useRef(false);
+  const maintenanceInProgress = useRef(false);
+  const reloadButton = useRef<HTMLButtonElement>(null);
+  const restoreReloadFocus = useRef(false);
+  const reloadConfirmationId = useId();
 
   useEffect(() => {
     let cancelled = false;
@@ -60,27 +70,62 @@ export function SettingsSection() {
     void rpc.call("defaultAgent", null).then((result) => {
       if (!cancelled) setDefaultAgent(result);
     });
+    void rpc.call("recoveryTimeout", null).then((result) => {
+      if (!cancelled) { setTimeoutSeconds(result.seconds); setTimeoutLoaded(true); }
+    }).catch(() => {
+      if (!cancelled) setTimeoutMessage("Could not load recovery timeout.");
+    });
     return () => {
       cancelled = true;
     };
   }, [rpc]);
 
+  useLayoutEffect(() => {
+    if (!reloading && restoreReloadFocus.current) {
+      restoreReloadFocus.current = false;
+      reloadButton.current?.focus();
+    }
+  }, [reloading]);
+
+  function toggleReloadConfirmation() {
+    if (maintenanceInProgress.current) return;
+    reloadConfirmationOpen.current = !reloadConfirmationOpen.current;
+    setConfirmingReload(reloadConfirmationOpen.current);
+    setReloadMessage(null);
+  }
+
+  function cancelReload() {
+    reloadConfirmationOpen.current = false;
+    setConfirmingReload(false);
+    reloadButton.current?.focus();
+  }
+
   async function reload() {
+    if (!reloadConfirmationOpen.current || maintenanceInProgress.current) return;
+    reloadConfirmationOpen.current = false;
+    maintenanceInProgress.current = true;
+    restoreReloadFocus.current = true;
+    setConfirmingReload(false);
     setReloading(true);
     setReloadMessage(null);
     try {
       const result = await rpc.call("reload", {});
-      setProbe(await rpc.call("probe", null));
-      setUpdate(await rpc.call("updateStatus", {}));
       setReloadMessage(result.ok ? "Reloaded." : (result.error ?? "Reload failed"));
+      await Promise.allSettled([
+        Promise.resolve().then(() => rpc.call("probe", null)).then(setProbe),
+        Promise.resolve().then(() => rpc.call("updateStatus", {})).then(setUpdate),
+      ]);
     } catch (error) {
       setReloadMessage(error instanceof Error ? error.message : String(error));
     } finally {
+      maintenanceInProgress.current = false;
       setReloading(false);
     }
   }
 
   async function installUpdate() {
+    if (maintenanceInProgress.current || reloadConfirmationOpen.current) return;
+    maintenanceInProgress.current = true;
     setUpdating(true);
     setReloadMessage(null);
     try {
@@ -97,6 +142,7 @@ export function SettingsSection() {
     } catch (error) {
       setReloadMessage(error instanceof Error ? error.message : String(error));
     } finally {
+      maintenanceInProgress.current = false;
       setUpdating(false);
     }
   }
@@ -115,6 +161,18 @@ export function SettingsSection() {
     } finally {
       setSavingAgent(false);
     }
+  }
+
+  async function saveTimeout() {
+    setSavingTimeout(true);
+    setTimeoutMessage(null);
+    try {
+      const saved = await rpc.call("setRecoveryTimeout", { seconds: timeoutSeconds });
+      setTimeoutSeconds(saved.seconds);
+      setTimeoutMessage("Saved.");
+    } catch (error) {
+      setTimeoutMessage(error instanceof Error ? error.message : String(error));
+    } finally { setSavingTimeout(false); }
   }
 
   return (
@@ -138,6 +196,23 @@ export function SettingsSection() {
             ))}
           </select>
         </label>
+        <label className="oc-settings__field">
+          <span>Recovery timeout (seconds)</span>
+          <input
+            aria-label="Recovery timeout (seconds)"
+            aria-describedby="recovery-timeout-help"
+            type="text"
+            inputMode="numeric"
+            value={timeoutSeconds}
+            disabled={!timeoutLoaded || savingTimeout}
+            onChange={(event) => setTimeoutSeconds(event.target.value)}
+          />
+        </label>
+        <p id="recovery-timeout-help">Leave blank for unlimited. Use whole seconds; zero stops waiting on connection loss.</p>
+        <button type="button" className="oc-settings__btn" disabled={!timeoutLoaded || savingTimeout} onClick={() => void saveTimeout()}>
+          {savingTimeout ? "Saving…" : "Save timeout"}
+        </button>
+        {timeoutMessage ? <p className="oc-settings__msg" role="status" data-ok={timeoutMessage === "Saved."}>{timeoutMessage}</p> : null}
         <div className="oc-settings__lane">
           <span>OpenCode version</span>
           <span className="oc-settings__value">
@@ -149,12 +224,33 @@ export function SettingsSection() {
           <button
             type="button"
             className="oc-settings__btn"
-            disabled={reloading}
-            onClick={() => void reload()}
+            ref={reloadButton}
+            disabled={reloading || updating}
+            aria-busy={reloading}
+            aria-expanded={confirmingReload}
+            aria-controls={confirmingReload ? reloadConfirmationId : undefined}
+            onClick={toggleReloadConfirmation}
           >
             {reloading ? "Reloading…" : "Reload OpenCode"}
           </button>
         </div>
+        {confirmingReload ? (
+          <div className="oc-settings__confirmation" id={reloadConfirmationId}>
+            <p role="alert">
+              Reloading stops the shared OpenCode server and disconnects all clients.
+              Active work could be interrupted and unsaved progress lost. Reload is{" "}
+              blocked if sessions are busy or their status is unknown.
+            </p>
+            <div className="oc-settings__confirmation-actions">
+              <button type="button" className="oc-settings__btn" onClick={cancelReload}>
+                Cancel
+              </button>
+              <button type="button" className="oc-settings__btn" onClick={() => void reload()}>
+                Confirm reload
+              </button>
+            </div>
+          </div>
+        ) : null}
         {update?.eligible && !update.current ? (
           <div className="oc-settings__actions">
             <span>
@@ -163,7 +259,7 @@ export function SettingsSection() {
             <button
               type="button"
               className="oc-settings__btn"
-              disabled={updating || reloading}
+              disabled={updating || reloading || confirmingReload}
               onClick={() => void installUpdate()}
             >
               {updating ? "Updating…" : "Update OpenCode"}
@@ -193,6 +289,7 @@ export function SettingsSection() {
       {reloadMessage ? (
         <p
           className="oc-settings__msg"
+          role="status"
           data-ok={reloadMessage === "Reloaded." || reloadMessage.startsWith("Updated")}
         >
           {reloadMessage}
