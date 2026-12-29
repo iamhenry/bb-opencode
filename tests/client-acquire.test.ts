@@ -2,6 +2,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import {
   acquireClient,
   createSdkClient,
+  rememberEndpointHeaders,
   type OpenCodeClient,
 } from "../src/client.js";
 
@@ -50,7 +51,7 @@ describe("acquireClient", () => {
     await vi.waitFor(() => expect(pending.length).toBe(1));
     expect(completed).toBe(false);
     expect(events).toContainEqual({
-      type: "session.idle", properties: { sessionID: "ses_1" },
+      type: "session.recovery.terminal", properties: { sessionID: "ses_1", outcome: "succeeded", eventId: undefined },
     });
     pending.shift()!({ value: {
       type: "session.compaction.started",
@@ -66,7 +67,7 @@ describe("acquireClient", () => {
     pending.shift()!({ value: { type: "session.execution.succeeded", data: { sessionID: "ses_1" } }, done: false });
     expect(await result).toBe(outcome === "ended" ? "success" : "compact failed");
     expect(events).toContainEqual({
-      type: "session.idle", properties: { sessionID: "ses_1", compactTerminal: true },
+      type: "session.recovery.terminal", properties: { sessionID: "ses_1", outcome: "succeeded", eventId: undefined, compactTerminal: true },
     });
   });
 
@@ -128,6 +129,99 @@ describe("acquireClient", () => {
     cache.delete("http://127.0.0.1:1");
     acquireClient(factory, cache, "http://127.0.0.1:1");
     expect(created).toBe(3);
+  });
+
+  it("does not route late events from a closed stream to its replacement", async () => {
+    const reads: Array<(event: IteratorResult<unknown>) => void> = [];
+    openCodeMake.mockReturnValue({ event: { subscribe: () => ({
+      [Symbol.asyncIterator]() { return this; },
+      next() { return new Promise(resolve => reads.push(resolve)); },
+    }) } });
+    const client = createSdkClient("http://127.0.0.1:9");
+    const first = await client.subscribe(() => {});
+    first.unsubscribe();
+    const handler = vi.fn();
+    const second = await client.subscribe(handler);
+    const idle = { value: { type: "session.execution.succeeded", data: { sessionID: "ses_1" } }, done: false };
+    reads.shift()!(idle);
+    await Promise.resolve();
+    expect(handler).not.toHaveBeenCalled();
+    reads.shift()!(idle);
+    await vi.waitFor(() => expect(handler).toHaveBeenCalledTimes(1));
+    second.unsubscribe();
+  });
+
+  it("keeps invalid interaction snapshots distinct from an empty queue", async () => {
+    openCodeMake.mockReturnValue({
+      session: { form: { list: async () => null } },
+      permission: { list: async () => ({}) },
+    });
+    const client = createSdkClient("http://127.0.0.1:9");
+    await expect(client.listPendingPermissions("ses_1")).rejects.toThrow("Invalid permission list");
+    await expect(client.listPendingQuestions("ses_1")).rejects.toThrow("Invalid form list");
+  });
+
+  it("reads only ID, type and delivery from the public pending inbox", async () => {
+    const list = vi.fn(async () => [{ id: "msg_1", type: "user", delivery: "steer", payload: { text: "private" } }]);
+    openCodeMake.mockReturnValue({ session: { inbox: { list } } });
+    const client = createSdkClient("http://127.0.0.1:9");
+    await expect(client.sessionInbox!("ses_1")).resolves.toEqual([{ id: "msg_1", type: "user", delivery: "steer" }]);
+    expect(list).toHaveBeenCalledWith({ sessionID: "ses_1" });
+  });
+
+  it("bounds checks for uncertain replies when the transport hangs", async () => {
+    vi.useFakeTimers();
+    try {
+      const list = () => new Promise<never>(() => {});
+      openCodeMake.mockReturnValue({ session: { form: { list } }, permission: { list } });
+      const client = createSdkClient("http://127.0.0.1:9");
+      const checks = Promise.all([
+        expect(client.listPendingQuestions("ses_1")).rejects.toThrow("form.list timed out"),
+        expect(client.listPendingPermissions("ses_1")).rejects.toThrow("permission.list timed out"),
+      ]);
+      await vi.advanceTimersByTimeAsync(8001);
+      await checks;
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("reports an ambiguous command timeout without dispatching the command twice", async () => {
+    vi.useFakeTimers();
+    try {
+      const command = vi.fn(() => new Promise<never>(() => {}));
+      openCodeMake.mockReturnValue({ session: {
+        get: async () => ({}), command,
+        instructions: { entry: { list: async () => [{ key: "bb", value: "" }] } },
+      } });
+      const client = createSdkClient("http://127.0.0.1:9");
+      const check = expect(client.sessionCommand("ses_1", { command: "review" }))
+        .rejects.toThrow("session.command timed out");
+      await vi.advanceTimersByTimeAsync(60_000);
+      await check;
+      expect(command).toHaveBeenCalledOnce();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not report idle for an invalid active-session response", async () => {
+    openCodeMake.mockReturnValue({ session: { active: async () => null } });
+    await expect(createSdkClient("http://127.0.0.1:9").sessionIsRunning("ses_1"))
+      .rejects.toThrow("invalid response");
+  });
+
+  it("recreates a cached client when service authentication changes at the same URL", () => {
+    const url = "http://fake-auth.invalid";
+    const cache = new Map<string, OpenCodeClient>();
+    const factory = vi.fn(stub);
+    rememberEndpointHeaders(url, { authorization: "Basic first" });
+    const first = acquireClient(factory, cache, url);
+    expect(acquireClient(factory, cache, url)).toBe(first);
+    rememberEndpointHeaders(url, { authorization: "Basic second" });
+    expect(acquireClient(factory, cache, url)).not.toBe(first);
+    expect(factory).toHaveBeenCalledTimes(2);
+    rememberEndpointHeaders(url, undefined);
   });
 
   it("warms a cold workspace before accepting an empty model catalog", async () => {

@@ -7,6 +7,7 @@ import {
 import { hostContract } from "./contract.js";
 import { PROVIDER_ID } from "./src/identity.js";
 import { resolveOpenCodeNativeRoots } from "./src/native-roots.js";
+import { writeRecoveryTimeout } from "./src/recovery-timeout.js";
 import {
   handleListAgents,
   handleListCommands,
@@ -43,6 +44,10 @@ if (wrapAt >= 0) {
 export default experimental_defineHostEntry({
   contract: { ...hostContract, ...experimental_nativeRootsHostContract },
   handlers: {
+    async setRecoveryTimeout({ seconds }, context) {
+      writeRecoveryTimeout(context.experimental_paths.dataDir, seconds);
+      return { ok: true };
+    },
     async probe(_input, context) {
       const result = await handleProbe(context.experimental_paths.dataDir);
       return {

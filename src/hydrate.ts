@@ -11,7 +11,10 @@ export interface HydrateMessage {
   info: {
     id?: string;
     role?: string;
+    outcome?: string;
+    error?: unknown;
     agent?: string;
+    time?: { completed?: number };
   };
   parts: Array<{
     id?: string;
@@ -163,6 +166,7 @@ export function hydrateDeltas(args: {
   for (let i = 0; i < args.messages.length; i += 1) {
     const message = args.messages[i];
     if (!message) continue;
+    if (message.info.role === "idle") continue;
     if (message.info.role === "user") {
       closeTurn();
       const text = userText(message);

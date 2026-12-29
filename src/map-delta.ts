@@ -1,4 +1,5 @@
 import { isBashToolName } from "./permissions/map.js";
+import type { HydrateMessage } from "./hydrate.js";
 import { stripTrailingDcpTags, visibleStreamingText } from "./dcp-tags.js";
 import {
   taskChildSessionId,
@@ -57,6 +58,35 @@ export function createMapDeltaState(): MapDeltaState {
     lastSnapshots: new Map(),
     callIdByCommand: new Map(),
   };
+}
+
+/** Correlation-only cursor: message text remains in OpenCode history. */
+export interface OutputWatermark { partId: string; channel: string; length: number; closed: boolean }
+
+export function outputWatermarks(state: MapDeltaState): OutputWatermark[] {
+  return [...state.textChannelByPart].flatMap(([partId, channel]) => {
+    const text = state.emittedText.get(channel);
+    return text === undefined ? [] : [{ partId, channel, length: text.length, closed: state.closedTextChannels.has(channel) }];
+  });
+}
+
+/** Recover only when every stored cursor can be matched to durable history. */
+export function restoreOutputWatermarks(state: MapDeltaState, marks: readonly OutputWatermark[], messages: readonly HydrateMessage[]): boolean {
+  const parts = messages.flatMap(message => message.parts);
+  if (marks.some(mark => {
+    const part = parts.find(candidate => candidate.id === mark.partId);
+    return typeof part?.text !== "string" || part.text.length < mark.length;
+  })) return false;
+  for (const mark of marks) {
+    const part = parts.find(candidate => candidate.id === mark.partId)!;
+    state.textChannelByPart.set(mark.partId, mark.channel);
+    state.emittedText.set(mark.channel, part.text!.slice(0, mark.length));
+    state.openedText.add(mark.channel);
+    state.nextTextSeq = Math.max(state.nextTextSeq, Number(mark.channel.slice("assistant:".length)) + 1);
+    if (mark.closed) state.closedTextChannels.add(mark.channel);
+    else state.openTextChannel = mark.channel;
+  }
+  return true;
 }
 
 /** Remember which call id the next bash part should join. Does not open a row. */

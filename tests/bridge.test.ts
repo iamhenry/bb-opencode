@@ -1,4 +1,7 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHash, randomUUID } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import {
   experimental_providerBridge,
   getCreateCount,
@@ -6,7 +9,7 @@ import {
   hydrateBoundSession,
   ingestOpenCodeEvent,
   recentUnknownLogLines,
-  resetBridgeForTests,
+  resetBridgeForTests as resetBridge,
   syncLiveTurnParts,
   syncSessionRevert,
   syncSessionTitle,
@@ -15,6 +18,10 @@ import { createFakeOpenCode, type FakeOpenCode } from "./fake-opencode.js";
 import { isDefaultOpenCodeTitle } from "../src/session-title.js";
 import { TASK_CHILD_BIND_TEXT } from "../src/task-thread.js";
 import { writeLivePermissionMode } from "../src/permission-mode-live.js";
+import { createV2EventState, translateV2Event } from "../src/v2-map.js";
+import hostEntry from "../host.js";
+import { tmpdir } from "node:os";
+import { readRecoveryTimeout } from "../src/recovery-timeout.js";
 
 const fullOptions = {
   permissionMode: "full",
@@ -54,9 +61,17 @@ async function flush(): Promise<void> {
 
 describe("provider bridge", () => {
   const messages: Array<Record<string, unknown>> = [];
+  let fixtureDir: string;
+  function resetBridgeForTests(next?: Parameters<typeof resetBridge>[0]) {
+    fixtureDir ||= mkdtempSync(join(tmpdir(), "bb-bridge-"));
+    resetBridge(next, fixtureDir);
+  }
 
   afterEach(() => {
     resetBridgeForTests();
+    rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = "";
+    vi.useRealTimers();
     messages.length = 0;
   });
 
@@ -113,6 +128,393 @@ describe("provider bridge", () => {
     });
     expect(fake.lastPrompt?.body).not.toHaveProperty("agent");
     expect(String(fake.lastPrompt?.body.system)).toContain("[BB safety]");
+  });
+
+  it("reconciles an admitted steer after a lost acknowledgement before sending later corrections", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: Array<Record<string, unknown>> = [];
+    let inbox: Array<{ id: string; type: string; delivery: string }> = [];
+    (fake.client as typeof fake.client & { sessionInbox: () => Promise<typeof inbox> }).sessionInbox = async () => inbox;
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.promptImpl = async (_id, body) => {
+      sent.push(body);
+      if (sent.length === 1) throw new Error("lost acknowledgement");
+    };
+    const steer = (id: string) => send({ id, method: "turn/steer", params: turnParams({
+      expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text: id, mentions: [] }],
+    }) });
+    steer("first");
+    await flush();
+    steer("second");
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ messageID: expect.stringMatching(/^msg_/), delivery: "steer" });
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && ["first", "second"].includes(String(d.clientRequestId)))).toEqual([]);
+
+    inbox = [{ id: sent[0].messageID as string, type: "user", delivery: "steer" }];
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent.map(body => (body.parts as Array<{ text: string }>)[0].text)).toEqual(["first", "second"]);
+    expect(sent.map(body => body.delivery)).toEqual(["steer", "steer"]);
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && ["first", "second"].includes(String(d.clientRequestId))).map(d => d.clientRequestId)).toEqual(["first", "second"]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not accept an ambiguous steer whose inbox delivery mode changed", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    fake.promptImpl = async () => { throw new Error("lost acknowledgement"); };
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "steer",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    const correction = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.enqueued", data: { inboxID: correction, item: { type: "user", delivery: "steer" } } },
+      { type: "session.inbox.delivery.changed", data: { inboxID: correction, delivery: "queue" } },
+    ] });
+    fake.client.sessionInbox = async () => [{ id: correction, type: "user", delivery: "queue" }];
+    await syncLiveTurnParts("ses_1");
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "steer" }));
+    expect(fake.calls.promptAsync).toBe(2);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("recovers a terminal after delivered corrections but does not include a later queued turn", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const corrections: string[] = [];
+    fake.promptImpl = async (_id, body) => { corrections.push(body.messageID as string); };
+    for (const id of ["first", "second"]) {
+      send({ id, method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: id,
+        input: [{ type: "text", text: id, mentions: [] }] }) });
+    }
+    await flush();
+    expect(corrections).toHaveLength(2);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    fake.messages.set("ses_1", [
+      { info: { id: original, role: "user" }, parts: [] },
+      { info: { id: "before", role: "assistant" }, parts: [{ type: "text", id: "before:t0", text: "before" }] },
+      { info: { id: corrections[0], role: "user" }, parts: [] },
+      { info: { id: corrections[1], role: "user" }, parts: [] },
+      { info: { id: "after", role: "assistant" }, parts: [{ type: "text", id: "after:t0", text: "after" }] },
+      { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: "later", role: "user" }, parts: [] },
+      { info: { id: "other", role: "assistant" }, parts: [{ type: "text", id: "other:t0", text: "not this turn" }] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: original } },
+      ...corrections.map(inboxID => ({ type: "session.inbox.delivered", data: { inboxID } })),
+      { type: "session.execution.succeeded", id: "evt_done" },
+      { type: "session.inbox.delivered", data: { inboxID: "later" } },
+    ] });
+    await syncLiveTurnParts("ses_1");
+    expect(threadDeltas().filter(d => d.kind === "item.textDelta").map(d => d.text)).toEqual(["before", "after"]);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: original })]);
+    expect(fake.calls.promptAsync).toBe(3);
+  });
+
+  it("keeps later corrections unaccepted and unsent when Stop follows an uncertain steer", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const sent: Array<Record<string, unknown>> = [];
+    fake.promptImpl = async (_id, body) => { sent.push(body); throw new Error("connection lost"); };
+    const steer = (id: string) => send({ id, method: "turn/steer", params: turnParams({
+      expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text: id, mentions: [] }],
+    }) });
+    steer("first");
+    await flush();
+    steer("second");
+    await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [{ type: "session.inbox.delivered", data: { inboxID: sent[0].messageID } }] });
+    await syncLiveTurnParts("ses_1");
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next" }) });
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(fake.calls.abort).toBe(0);
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && ["first", "second"].includes(String(d.clientRequestId)))).toEqual([]);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "next", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+  });
+
+  it("keeps future turn/start input out of the resumed execution", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "queued", method: "turn/start", params: turnParams({ clientRequestId: "queued",
+      input: [{ type: "text", text: "future task", mentions: [] }] }) });
+    await flush();
+    expect(sent).toEqual([]);
+    fake.messages.set("ses_1", [
+      { info: { id: original, role: "user" }, parts: [] },
+      { info: { id: "msg_original", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    expect(sent).toEqual([]);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: original })]);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "queued" }));
+    expect(messages).toContainEqual(expect.objectContaining({ id: "queued", error: expect.objectContaining({ message: expect.stringMatching(/queued/i) }) }));
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "queued",
+      input: [{ type: "text", text: "future task", mentions: [] }] }) });
+    await flush();
+    expect(sent).toEqual(["future task"]);
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && d.clientRequestId === "queued")).toHaveLength(1);
+  });
+
+  it("delivers an unsent correction only after the original execution is confirmed running", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: Array<Record<string, unknown>> = [];
+    fake.promptImpl = async (_id, body) => { sent.push(body); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "correct course", mentions: [] }] }) });
+    await flush();
+    expect(sent).toEqual([]);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.runningIds.add("ses_1");
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]).toMatchObject({ delivery: "steer", parts: [{ type: "text", text: "correct course" }] });
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && d.clientRequestId === "held")).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps a correction pending when its original execution completes before reconnect", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "too late", mentions: [] }] }) });
+    await flush();
+    fake.messages.set("ses_1", [
+      { info: { id: original, role: "user" }, parts: [] },
+      { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    await syncLiveTurnParts("ses_1");
+    expect(sent).toEqual([]);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: original })]);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+  });
+
+  it("reconciles an exact cancellation without acknowledging or replaying the cancelled correction", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: Array<Record<string, unknown>> = [];
+    fake.promptImpl = async (_id, body) => { sent.push(body); if (sent.length === 1) throw new Error("lost response"); };
+    const steer = (id: string) => send({ id, method: "turn/steer", params: turnParams({
+      expectedTurnId: "turn_1", clientRequestId: id, input: [{ type: "text", text: id, mentions: [] }],
+    }) });
+    steer("first");
+    await flush();
+    steer("second");
+    await flush();
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.enqueued", data: { inboxID: sent[0].messageID } },
+      { type: "session.inbox.cancelled", data: { inboxID: sent[0].messageID } },
+    ] });
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent.map(body => (body.parts as Array<{ text: string }>)[0].text)).toEqual(["first", "second"]);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "first" }));
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && d.clientRequestId === "second")).toHaveLength(1);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: "Follow-up cancelled" }));
+  });
+
+  it("keeps an uncertain correction and following input blocked when evidence is unavailable", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); throw new Error("lost response"); };
+    for (const id of ["first", "second", "third"]) {
+      send({ id, method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: id,
+        input: [{ type: "text", text: id, mentions: [] }] }) });
+      await flush();
+    }
+    fake.client.sessionLog = async () => { throw new Error("log unavailable"); };
+    fake.client.sessionInbox = async () => { throw new Error("inbox unavailable"); };
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(sent).toEqual(["first"]);
+    expect(threadDeltas().filter(d => d.kind === "input.accepted" && ["first", "second", "third"].includes(String(d.clientRequestId)))).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not send held corrections into a newer execution observed after recovery", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "only the original task", mentions: [] }] }) });
+    await flush();
+    fake.messages.set("ses_1", [
+      { info: { id: original, role: "user" }, parts: [] },
+      { info: { id: "msg_original", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: "newer", role: "user" }, parts: [] },
+    ]);
+    fake.runningIds.add("ses_1");
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+  });
+
+  it("does not send held corrections while a recovered question is awaiting an answer", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.runningIds.add("ses_1");
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: { id: "q-held", sessionID: "ses_1",
+      questions: [{ question: "Proceed?", options: [{ label: "Yes" }] }] } });
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent).toEqual([]);
+    expect(messages.filter(message => message.id === "oc-q-q-held")).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("rechecks the original execution before dispatch when newer work races reattachment", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    const sent: string[] = [];
+    fake.promptImpl = async (_id, body) => { sent.push((body.parts as Array<{ text: string }>)[0].text); };
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    fake.messages.set("ses_1", [{ info: { id: original, role: "user" }, parts: [] }]);
+    fake.client.sessionIsRunning = async () => {
+      fake.messages.set("ses_1", [
+        { info: { id: original, role: "user" }, parts: [] },
+        { info: { id: "msg_old", role: "idle", outcome: "succeeded" }, parts: [] },
+        { info: { id: "newer", role: "user" }, parts: [] },
+      ]);
+      return true;
+    };
+    await syncLiveTurnParts("ses_1");
+    await flush();
+    expect(sent).toEqual([]);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+  });
+
+  it("does not project later execution output after an admitted correction", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const original = fake.lastPrompt!.body.messageID as string;
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "steer",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    const correction = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: original, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: correction, role: "user" }, parts: [] },
+      { info: { id: "unrelated", role: "assistant" }, parts: [{ type: "text", id: "unrelated:t0", text: "later execution" }] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    expect(threadDeltas().filter(d => d.kind === "item.textDelta" && d.text === "later execution")).toEqual([]);
+  });
+
+  it("keeps Stop unconfirmed when an admitted steer is still pending in the inbox", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "steer",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await flush();
+    expect(fake.calls.abort).toBe(0);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: "OpenCode stop unconfirmed" }));
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next" }) });
+    await flush();
+    expect(fake.calls.promptAsync).toBe(2);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "next", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+  });
+
+  it("keeps a steer unsent if the opening prompt acknowledgement is uncertain", async () => {
+    const fake = installFake();
+    let reject!: (error: Error) => void;
+    fake.promptImpl = () => new Promise((_resolve, fail) => { reject = fail; });
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    send({ id: "turn", method: "turn/start", params: turnParams() });
+    send({ id: "steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "held",
+      input: [{ type: "text", text: "correction", mentions: [] }] }) });
+    await flush();
+    reject(new Error("lost opening acknowledgement"));
+    await flush();
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "held" }));
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not inject an old turn's delayed steer into a later turn", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    send({ id: "old-steer", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "old-steer",
+      input: [{ type: "text", text: "old correction", mentions: [] }] }) });
+    await flush();
+    fake.messages.set("ses_1", []);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next",
+      input: [{ type: "text", text: "new task", mentions: [] }] }) });
+    await flush();
+    const before = fake.calls.promptAsync;
+    send({ id: "delayed", method: "turn/steer", params: turnParams({ expectedTurnId: "turn_1", clientRequestId: "delayed",
+      input: [{ type: "text", text: "old correction", mentions: [] }] }) });
+    await flush();
+    expect(fake.calls.promptAsync).toBe(before);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "delayed" }));
   });
 
   it("keeps omitted instructions but applies explicit updates", async () => {
@@ -480,7 +882,7 @@ describe("provider bridge", () => {
     );
   });
 
-  it("bounded startup recovery retries one transient health stall then starts the thread once", async () => {
+  it.each(["OpenCode serve did not answer health (timed out)", "OpenCode service did not answer health (health timed out after 5000ms)"])("bounded startup recovery retries one transient health stall then starts the thread once: %s", async (detail) => {
     const fake = createFakeOpenCode();
     let clock = 1000;
     resetBridgeForTests({
@@ -496,10 +898,7 @@ describe("provider bridge", () => {
       clock += 120;
       healthCalls += 1;
       if (healthCalls === 1) {
-        throw Object.assign(
-          new Error("OpenCode serve did not answer health (timed out)"),
-          { name: "TimeoutError" },
-        );
+        throw new Error(detail);
       }
       return { healthy: true, version: "2.0.18" };
     };
@@ -1987,7 +2386,7 @@ describe("provider bridge", () => {
     expect(getCreateCount()).toBe(0);
   });
 
-  it("stops the parent and listed live children (ISC-19)", async () => {
+  it("does not interrupt the parent or listed children before prompt acceptance (ISC-19)", async () => {
     const fake = installFake();
     fake.promptImpl = () => new Promise(() => undefined);
     fake.sessions.set("child_1", {
@@ -2017,7 +2416,8 @@ describe("provider bridge", () => {
       },
     });
     await flush();
-    expect(fake.calls.abort).toBeGreaterThanOrEqual(2);
+    expect(fake.calls.abort).toBe(0);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: "OpenCode stop unconfirmed" }));
     const boundaries = messages.flatMap((message) => {
       if (message.method !== "thread/delta") return [];
       return (
@@ -2103,6 +2503,149 @@ describe("provider bridge", () => {
     });
     expect(texts).toContain("SMOKE_OK");
     expect(await syncLiveTurnParts("ses_1")).toBe(false);
+  });
+
+  it("does not repeat V2 text when history wins the race against its first live delta", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [
+        { id: "msg_assistant:t0", type: "text", text: "hello" },
+      ] },
+    ]);
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0",
+    } });
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0", delta: "hello",
+    } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello"]);
+  });
+
+  it("keeps V2 text streamed beyond a history snapshot when the catch-up is chunked", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [
+        { id: "msg_assistant:t0", type: "text", text: "hello" },
+      ] },
+    ]);
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0",
+    } });
+    await syncLiveTurnParts("ses_1");
+    for (const delta of ["hel", "lo world"]) await ingestOpenCodeEvent({
+      type: "session.next.text.delta", properties: { sessionID: "ses_1", textID: "msg_assistant:t0", delta },
+    });
+    await ingestOpenCodeEvent({ type: "session.next.text.ended", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0", text: "hello world",
+    } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello", " world"]);
+  });
+
+  it("preserves a repeated suffix when the live stream did not observe the part start", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [
+        { id: "msg_assistant:t0", type: "text", text: "hello" },
+      ] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0", delta: "hello",
+    } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello", "hello"]);
+  });
+
+  it("deduplicates history-first text when the live start was queued behind it", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [
+        { id: "msg_assistant:t0", type: "text", text: "hello" },
+      ] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0",
+    } });
+    await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: {
+      sessionID: "ses_1", textID: "msg_assistant:t0", delta: "hello",
+    } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello"]);
+  });
+
+  it("advances the catch-up boundary when history grows before the live delta", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const part = { id: "msg_assistant:t0", type: "text", text: "hello" };
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [part] },
+    ]);
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: {
+      sessionID: "ses_1", textID: part.id,
+    } });
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    part.text = "hello world";
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: {
+      sessionID: "ses_1", textID: part.id, delta: "hello world",
+    } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello", " world"]);
+  });
+
+  it("keeps new text when a grown snapshot is caught up exactly", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const part = { id: "msg_assistant:t0", type: "text", text: "hello" };
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [part] },
+    ]);
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: { sessionID: "ses_1", textID: part.id } });
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    part.text = "hello world";
+    await syncLiveTurnParts("ses_1");
+    for (const delta of ["hello world", " world"]) await ingestOpenCodeEvent({
+      type: "session.next.text.delta", properties: { sessionID: "ses_1", textID: part.id, delta },
+    });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello", " world", " world"]);
+  });
+
+  it("advances a partial catch-up while a later snapshot is rendered", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const part = { id: "msg_assistant:t0", type: "text", text: "hello" };
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_assistant", role: "assistant" }, parts: [part] },
+    ]);
+    await ingestOpenCodeEvent({ type: "session.next.text.started", properties: { sessionID: "ses_1", textID: part.id } });
+    await syncLiveTurnParts("ses_1");
+    await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: { sessionID: "ses_1", textID: part.id, delta: "hel" } });
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    part.text = "hello world";
+    await syncLiveTurnParts("ses_1");
+    for (const delta of ["lo world", " world"]) await ingestOpenCodeEvent({
+      type: "session.next.text.delta", properties: { sessionID: "ses_1", textID: part.id, delta },
+    });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello", " world", " world"]);
   });
 
   it("does not remint same-turn text when poll sees a different part id", async () => {
@@ -2665,6 +3208,8 @@ describe("provider bridge", () => {
     });
     await flush();
     const secondUserId = String(fake.lastPrompt?.body.messageID);
+    expect(messages.find(message => message.id === "turn2")).toMatchObject({ result: {} });
+    expect(secondUserId).not.toBe(firstUserId);
     messages.length = 0;
     expect(await syncLiveTurnParts("ses_1")).toBe(false);
     const stale = messages.flatMap((message) => {
@@ -2762,6 +3307,8 @@ describe("provider bridge", () => {
     });
     await flush();
     const currentUserId = String(fake.lastPrompt?.body.messageID);
+    expect(messages.find(message => message.id === "turn2")).toMatchObject({ result: {} });
+    expect(fake.calls.promptAsync).toBe(2);
     fake.messages.set("ses_1", [
       ...oldHistory,
       {
@@ -3052,29 +3599,2013 @@ describe("provider bridge", () => {
     ).toBe(false);
   });
 
-  it("errors live turns when the event stream dies and serve is gone (ISC-26)", async () => {
+  it("ends the local wait immediately when Stop is requested offline, without aborting on reconnect", async () => {
+    const { fake, attach } = await startReconnectFixture();
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    messages.length = 0;
+    send({ id: "stop", method: "thread/stop", params: {
+      threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt",
+    } });
+
+    expect(messages).toContainEqual(expect.objectContaining({ id: "stop", result: {} }));
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({
+      kind: "provider.warning",
+      details: expect.stringMatching(/(cannot|could not|unconfirmed).*(stop|stopped)|stop.*(cannot|could not|unconfirmed)/i),
+    }));
+    expect(fake.calls.abort).toBe(0);
+
+    attach.mockResolvedValue({ url: fake.client.url, pid: 1, port: 9 });
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps Stop in effect across repeated requests and a newer execution in the same session", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop-one", method: "thread/stop", params: {
+      threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt",
+    } });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "newer", role: "user" }, parts: [] },
+    ]);
+    fake.runningIds.add("ses_1");
+    await vi.advanceTimersByTimeAsync(250);
+    send({ id: "stop-two", method: "thread/stop", params: {
+      threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt",
+    } });
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(30_000);
+
+    expect(messages).toContainEqual(expect.objectContaining({ id: "stop-two", result: {} }));
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("interrupts an accepted online turn once and allows the next prompt", async () => {
     const fake = installFake();
-    fake.healthy = false;
-    fake.promptImpl = () => new Promise(() => undefined);
+    await startLiveTurn(fake);
+    const params = { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" };
+    send({ id: "stop", method: "thread/stop", params });
+    send({ id: "duplicate", method: "thread/stop", params });
+    expect(fake.calls.abort).toBe(1);
+    expect(fake.lastAbort?.id).toBe("ses_1");
+    await flush();
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(threadDeltas().some(delta => delta.summary === "OpenCode stop unconfirmed")).toBe(false);
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next" }) });
+    await flush();
+    expect(fake.calls.promptAsync).toBe(2);
+  });
+
+  it("immediately stops identifiable live Task children of an accepted turn without replaying Stop", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const aborted: string[] = [];
+    fake.abortImpl = async id => { aborted.push(id); return true; };
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "child_live", parentID: "ses_1" } });
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "child_done", parentID: "ses_1" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "child_done", parentID: "ses_1" } });
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "unrelated", parentID: "ses_other" } });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    expect(aborted).toEqual(["ses_1", "child_live"]);
+    await flush();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await flush();
+    expect(aborted).toEqual(["ses_1", "child_live"]);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+  });
+
+  it("does not stop a Task child whose terminal arrived before its history projection", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const aborted: string[] = [];
+    fake.abortImpl = async id => { aborted.push(id); return true; };
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "child", parentID: "ses_1" } });
+    await ingestOpenCodeEvent({ type: "session.recovery.terminal", properties: { sessionID: "child", eventId: "evt_done", outcome: "succeeded" } });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    expect(aborted).toEqual(["ses_1"]);
+    await flush();
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not replay a failed online interrupt after reconnect", async () => {
+    const { fake } = await startReconnectFixture();
+    fake.abortImpl = async () => { throw new Error("transport disconnected"); };
+    send({ id: "stop", method: "thread/stop", params: {
+      threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt",
+    } });
+
+    expect(messages).toContainEqual(expect.objectContaining({ id: "stop", result: {} }));
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: expect.stringMatching(/stop.*unconfirmed/i) }));
+    expect(fake.calls.abort).toBe(1);
+  });
+
+  it("keeps Stop unconfirmed when an interrupted=false result or unrelated terminal appears", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "later-user", role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.inbox.delivered", data: { inboxID: "later-user" } },
+      { id: "evt_other", type: "session.execution.interrupted", data: { reason: "user" } },
+    ] });
+    await vi.advanceTimersByTimeAsync(2500);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("resolves a stopped wait only from the matching terminal, then permits a later turn", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_original", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: "later-user", role: "user" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_original", type: "session.execution.succeeded" },
+      { type: "session.inbox.delivered", data: { inboxID: "later-user" } },
+    ] });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: expect.stringMatching(/completed.*stop/i) }));
+    expect(turnBoundaries()).toHaveLength(1);
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "next", result: {} }));
+    expect(fake.calls.promptAsync).toBe(2);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("does not report a matching shutdown interruption as a confirmed stop", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_shutdown", type: "session.execution.interrupted", data: { reason: "shutdown" } },
+      { type: "session.execution.started" },
+    ] });
+    await vi.advanceTimersByTimeAsync(2500);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(threadDeltas().some(delta => /interruption confirmed/i.test(String(delta.summary)))).toBe(false);
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not confirm a terminal from a different execution during a native restart", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_shutdown", type: "session.execution.interrupted", data: { reason: "shutdown" } },
+      { type: "session.execution.started" },
+      { id: "evt_resumed", type: "session.execution.succeeded" },
+    ] });
+    await vi.advanceTimersByTimeAsync(2500);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps Stop effective while a late failure of the original submission settles", async () => {
+    const fake = installFake();
+    let rejectPrompt!: (error: Error) => void;
+    fake.promptImpl = () => new Promise((_resolve, reject) => { rejectPrompt = reject; });
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    rejectPrompt(Object.assign(new Error("rejected"), { status: 400 }));
+    await flush();
+    send({ id: "next", method: "turn/start", params: turnParams({ clientRequestId: "next" }) });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "next", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("suppresses a late question or permission from an unconfirmed stopped session", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    messages.length = 0;
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "late-question", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    } });
+    await ingestOpenCodeEvent({ type: "permission.asked", properties: {
+      id: "late-permission", sessionID: "ses_1", permission: "bash", patterns: ["*"],
+    } });
+    expect(messages.some(message => message.method === "interaction/request")).toBe(false);
+    expect(fake.calls.questionReject).toHaveLength(0);
+    expect(fake.calls.reply).toHaveLength(0);
+  });
+
+  it("discards unanswered and already queued interaction responses on Stop", async () => {
+    const fake = installFake();
+    const reply = vi.fn(async () => undefined);
+    fake.client.replyQuestion = reply;
+    await startLiveTurn(fake);
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "pending-question", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    expect(messages.some(message => message.method === "interaction/request")).toBe(true);
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "oc-q-pending-question", result: { kind: "user_answer", answers: { "pending-question:q1": { selected: ["Yes"] } } } });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(reply).not.toHaveBeenCalled();
+    expect(fake.calls.questionReject).toHaveLength(0);
+  });
+
+  it("rejects Stop for a different provider session without touching either turn", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    send({ id: "wrong-stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_other", intent: "interrupt" } });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "wrong-stop", error: expect.anything() }));
+    expect(fake.calls.abort).toBe(0);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not interrupt a session when Stop arrives after its turn has settled", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(1);
+    send({ id: "late-stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "late-stop", result: {} }));
+    expect(fake.calls.abort).toBe(0);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("does not reject late questions from a stopped turn's child session", async () => {
+    const fake = installFake();
+    fake.abortImpl = async () => false;
+    await startLiveTurn(fake);
+    fake.sessions.set("child_1", { id: "child_1", parentID: "ses_1", directory: "/tmp/a" });
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "child_1", parentID: "ses_1" } });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "child-question", sessionID: "child_1",
+      questions: [{ question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    expect(fake.calls.questionReject).toHaveLength(0);
+    expect(fake.calls.abort).toBe(2);
+  });
+
+  it("keeps Stop unconfirmed when the original input is found only in truncated history", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_other", type: "session.execution.succeeded" },
+    ] });
+    fake.client.sessionMessages = async () => [
+      { info: { id: "unrelated", role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "succeeded" }, parts: [] },
+    ];
+    await vi.advanceTimersByTimeAsync(2500);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not auto-approve a child permission while its parent stop is unconfirmed", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    fake.sessions.set("child_1", { id: "child_1", parentID: "ses_1", directory: "/tmp/a" });
+    await ingestOpenCodeEvent({ type: "session.created", properties: { sessionID: "child_1", parentID: "ses_1" } });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await ingestOpenCodeEvent({ type: "permission.asked", properties: {
+      id: "child-permission", sessionID: "child_1", permission: "bash", patterns: ["*"],
+      metadata: { command: "git status" },
+    } });
+    expect(fake.calls.reply).toHaveLength(0);
+  });
+
+  it("confirms a matching remote interruption only after its terminal becomes durable", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_user_stop", type: "session.execution.interrupted", data: { reason: "user" } },
+    ] });
+    fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(threadDeltas().some(delta => /interruption confirmed/i.test(String(delta.summary)))).toBe(false);
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_user_stop", role: "idle", outcome: "interrupted" }, parts: [] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(threadDeltas().filter(delta => /interruption confirmed/i.test(String(delta.summary)))).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("rejects a stale confirmed interruption even when matching history later succeeds", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_stale", type: "session.execution.interrupted", data: { reason: "user" } },
+    ] });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_stale", role: "idle", outcome: "interrupted" }, parts: [] },
+      { info: { id: "msg_later", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await vi.advanceTimersByTimeAsync(250);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("ignores a setup failure arriving after Stop while client health is pending", async () => {
+    const fake = installFake();
     send({ id: "start", method: "thread/start", params: sessionParams() });
     await flush();
-    send({
-      id: "turn",
-      method: "turn/start",
-      params: turnParams({ input: [{ type: "text", text: "go", mentions: [] }] }),
-    });
+    let rejectHealth!: (error: Error) => void;
+    fake.client.health = () => new Promise((_resolve, reject) => { rejectHealth = reject; });
+    send({ id: "turn", method: "turn/start", params: turnParams() });
     await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    rejectHealth(new Error("unavailable"));
+    await flush();
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("does not dispatch a steer whose health check finishes after Stop", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    let resumeHealth!: (value: { healthy: boolean; version: string }) => void;
+    fake.client.health = () => new Promise(resolve => { resumeHealth = resolve; });
+    send({ id: "steer", method: "turn/steer", params: turnParams({
+      expectedTurnId: "turn_1", clientRequestId: "steer-after-stop",
+      input: [{ type: "text", text: "late steer", mentions: [] }],
+    }) });
+    await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    resumeHealth({ healthy: true, version: "2.0.18" });
+    await flush();
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "steer-after-stop" }));
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps Stop unconfirmed when an in-flight steer may have reached OpenCode", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    let finishSteer!: () => void;
+    fake.promptImpl = () => new Promise(resolve => { finishSteer = () => resolve(undefined); });
+    send({ id: "steer", method: "turn/steer", params: turnParams({
+      expectedTurnId: "turn_1", clientRequestId: "racing-steer",
+      input: [{ type: "text", text: "racing steer", mentions: [] }],
+    }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(fake.calls.promptAsync).toBe(2);
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_end", type: "session.execution.succeeded" },
+    ] });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    finishSteer();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(threadDeltas()).not.toContainEqual(expect.objectContaining({ kind: "input.accepted", clientRequestId: "racing-steer" }));
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("keeps Stop unconfirmed when a permission response may still reach OpenCode", async () => {
+    const fake = installFake();
+    const reply = vi.fn(() => new Promise<void>(() => undefined));
+    fake.client.replyQuestion = reply;
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "pending-question", sessionID: "ses_1",
+      questions: [{ question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    send({ id: "oc-q-pending-question", result: { kind: "user_answer", answers: { "pending-question:q1": { selected: ["Yes"] } } } });
+    expect(reply).toHaveBeenCalledTimes(1);
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { id: "evt_end", type: "session.execution.succeeded" },
+    ] });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not rejoin an unconfirmed stopped task during thread resume", async () => {
+    const fake = installFake();
+    fake.abortImpl = async () => false;
+    await startLiveTurn(fake);
+    fake.runningIds.add("ses_1");
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    messages.length = 0;
+    send({ id: "resume", method: "thread/resume", params: {
+      ...sessionParams(), providerThreadId: "ses_1",
+    } });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "resume", result: expect.anything() }));
+    expect(threadDeltas().some(delta => delta.kind === "turn.open")).toBe(false);
+    expect(fake.calls.abort).toBe(1);
+  });
+
+  it("reports an unconfirmed Stop when thread resume rebinds the session", async () => {
+    const fake = installFake();
+    fake.abortImpl = async () => false;
+    await startLiveTurn(fake);
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    messages.length = 0;
+    send({ id: "resume", method: "thread/resume", params: { ...sessionParams(), providerThreadId: "ses_1" } });
+    await flush();
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: "OpenCode stop unconfirmed" }));
+    expect(fake.calls.abort).toBe(1);
+  });
+
+  it("does not let an in-flight child permission lookup approve after Stop", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const child = { id: "child_lookup", parentID: "ses_1", directory: "/tmp/a" };
+    let release!: () => void;
+    const getSession = fake.client.getSession;
+    fake.client.getSession = async (id) => id === child.id
+      ? new Promise(resolve => { release = () => resolve(child); })
+      : getSession(id);
+    const ask = ingestOpenCodeEvent({ type: "permission.asked", properties: {
+      id: "child-permission", sessionID: child.id, permission: "bash", patterns: ["*"],
+      metadata: { command: "git status" },
+    } });
+    expect(release).toBeDefined();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    release();
+    await ask;
+    expect(fake.calls.reply).toHaveLength(0);
+    expect(fake.calls.abort).toBe(1);
+  });
+
+  it("keeps Stop for one session from affecting another live thread", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    send({ id: "second-start", method: "thread/start", params: sessionParams({ threadId: "thr_2" }) });
+    await flush();
+    send({ id: "second-turn", method: "turn/start", params: turnParams({ threadId: "thr_2", providerThreadId: "ses_2", clientRequestId: "req_2" }) });
+    await flush();
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_2" } });
+    expect(turnBoundaries().filter(boundary => boundary.status === "interrupted")).toHaveLength(1);
+    expect(turnBoundaries().filter(boundary => boundary.status === "completed")).toHaveLength(1);
+    expect(fake.calls.abort).toBe(1);
+    expect(fake.lastAbort?.id).toBe("ses_1");
+    expect(fake.calls.promptAsync).toBe(2);
+  });
+
+  it("keeps Stop and recovery timeout isolated between concurrent threads", async () => {
+    const fake = createFakeOpenCode();
+    fake.emitIdleAfterPrompt = false;
+    resetBridgeForTests({ acquire: () => fake.client, getRecoveryTimeoutSeconds: () => 1,
+      attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+    vi.useFakeTimers();
+    const perThread = (threadId: string) => messages.flatMap(message => {
+      const params = message.params as { threadId?: string; deltas?: Array<Record<string, unknown>> } | undefined;
+      return params?.threadId === threadId ? params.deltas ?? [] : [];
+    });
+    for (const [threadId, sessionId, requestId] of [["thr_1", "ses_1", "req_1"], ["thr_2", "ses_2", "req_2"]]) {
+      send({ id: `start-${threadId}`, method: "thread/start", params: sessionParams({ threadId }) });
+      await vi.advanceTimersByTimeAsync(0);
+      send({ id: `turn-${threadId}`, method: "turn/start", params: turnParams({ threadId, providerThreadId: sessionId, clientRequestId: requestId }) });
+      await vi.advanceTimersByTimeAsync(0);
+    }
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_2", reason: "shutdown" } });
+    send({ id: "stop-one", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(perThread("thr_1").filter(d => d.kind === "turn.boundary")).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(perThread("thr_1").some(d => d.kind === "provider.warning" && /timed out/i.test(String(d.summary)))).toBe(false);
+    expect(perThread("thr_2").filter(d => d.kind === "turn.boundary")).toEqual([expect.objectContaining({ status: "interrupted" })]);
+    expect(perThread("thr_2")).toContainEqual(expect.objectContaining({ kind: "provider.warning", summary: "OpenCode recovery timed out" }));
+    expect(fake.calls.promptAsync).toBe(2);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("keeps the original turn open when a shutdown interruption is followed by stale idle", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const sent = fake.calls.promptAsync;
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, {
+      type: "session.execution.interrupted",
+      id: "evt_shutdown",
+      created: Date.now(),
+      data: { sessionID: "ses_1", reason: "shutdown" },
+    })) await ingestOpenCodeEvent(event);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(sent);
+  });
+
+  it("waits through an idle restart gap and recovers the matching terminal result once", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const state = createV2EventState();
+    const emitV2 = async (type: string, data: Record<string, unknown>) => {
+      for (const event of translateV2Event(state, { type, data: { sessionID: "ses_1", ...data } })) {
+        await ingestOpenCodeEvent(event);
+      }
+    };
+    await emitV2("session.text.delta", { assistantMessageID: "a1", ordinal: 0, delta: "before" });
+    await emitV2("session.execution.interrupted", { reason: "shutdown" });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "a1", role: "assistant", time: { completed: 1 } }, parts: [{ type: "text", id: "a1:t0", text: "before" }] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(0);
+
+    fake.messages.set("ses_1", [
+      ...fake.messages.get("ses_1")!,
+      { info: { id: "a2", role: "assistant", time: { completed: 2 } }, parts: [{ type: "text", id: "a2:t0", text: "after" }] },
+      { info: { id: "idle1", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await syncLiveTurnParts("ses_1");
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed", providerCheckpointId: inputId });
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["before", "after"]);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("pages past 150 messages to recover a long original turn exactly once", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      ...Array.from({ length: 205 }, (_, i) => ({
+        info: { id: `step_${i}`, role: "assistant" },
+        parts: [{ type: "text", id: `step_${i}:t0`, text: `output ${i}` }],
+      })),
+      { info: { id: "msg_long_done", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.succeeded", id: "evt_long_done" },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: inputId })]);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta" && delta.text === "output 0")).toHaveLength(1);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta" && delta.text === "output 204")).toHaveLength(1);
+    expect(fake.calls.messageReads.some(read => read.id === "ses_1" && read.limit === 150 && read.before)).toBe(true);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("recovers an empty successful result after an abrupt disconnect without submitting another prompt", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "idle-empty", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed", providerCheckpointId: inputId });
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps recovery open when an idle marker belongs to a later user request", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "other-user", role: "user" }, parts: [] },
+      { info: { id: "other-idle", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("restores a pending question once after an abrupt disconnect", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+    fake.client.listPendingQuestions = async () => [{
+      id: "q-recovered", sessionID: "ses_1",
+      questions: [{ question: "Proceed?", options: [{ label: "Yes" }, { label: "No" }] }],
+    }];
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(2500);
+    expect(messages.filter(message => message.id === "oc-q-q-recovered")).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("reports a confirmed missing session after reconnect without creating a replacement", async () => {
+    const { fake } = await startReconnectFixture();
+    fake.client.getSession = async () => { throw Object.assign(new Error("not found"), { status: 404 }); };
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "failed", error: { message: expect.stringMatching(/session.*(missing|found)/i) } });
+    expect(fake.calls.create).toBe(1);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("reports confirmed native resumption once but not the restart notice alone", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+    const state = createV2EventState();
+    const emitV2 = async (type: string, data: Record<string, unknown> = {}) => {
+      for (const event of translateV2Event(state, { type, data: { sessionID: "ses_1", ...data } })) {
+        await ingestOpenCodeEvent(event);
+      }
+    };
+    await emitV2("session.execution.interrupted", { reason: "shutdown" });
+    await emitV2("session.synthetic", { metadata: { notice: "restart" }, text: "private restart text" });
+    expect(threadDeltas().filter(delta => delta.kind === "provider.warning")).toHaveLength(0);
+    fake.runningIds.add("ses_1");
+    await emitV2("session.execution.started");
+    await syncLiveTurnParts("ses_1");
+    await syncLiveTurnParts("ses_1");
+    expect(threadDeltas().filter(delta => delta.kind === "provider.warning" && /resum|reattach/i.test(String(delta.summary)))).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(recentUnknownLogLines().join("\n")).not.toContain("private restart text");
+  });
+
+  it("ignores a stale terminal from the previous request when the current request has started", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: "old-user", role: "user" }, parts: [] },
+      { info: { id: "old-idle", role: "idle", outcome: "interrupted" }, parts: [] },
+      { info: { id: inputId, role: "user" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "user" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("settles a matching user interruption and preserves an unrelated thread", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    send({ id: "second-start", method: "thread/start", params: sessionParams({ threadId: "thr_2" }) });
+    await flush();
+    send({ id: "second-turn", method: "turn/start", params: turnParams({ threadId: "thr_2", providerThreadId: "ses_2", clientRequestId: "req_2" }) });
+    await flush();
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_ended", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "user" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "interrupted", providerCheckpointId: inputId });
+    expect(fake.calls.promptAsync).toBe(2);
+  });
+
+  it.each(["user", "superseded", "inactivity"])("reports the matching interruption reason %s", async reason => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_ended", data: { reason } },
+    ] });
+    for (const event of translateV2Event(createV2EventState(), { id: "evt_ended", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason } })) await ingestOpenCodeEvent(event);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", details: expect.stringContaining(reason) }));
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it.each(["user", "superseded", "inactivity"])("recovers a missed %s interruption from the retained log on reconnect", async reason => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "partial result" }] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_ended", data: { reason } },
+    ] });
+
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["partial result"]);
+    expect(threadDeltas().filter(delta => delta.kind === "provider.warning" && delta.summary === "OpenCode execution interrupted"))
+      .toEqual([expect.objectContaining({ details: expect.stringContaining(reason) })]);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("recovers a missed interruption after an earlier expired terminal was retired", async () => {
+    let timeout: number | null = 0;
+    const { fake } = await startReconnectFixture(() => timeout);
+    const oldInput = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    fake.messages.set("ses_1", [
+      { info: { id: oldInput, role: "user" }, parts: [] },
+      { info: { id: "msg_old_done", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: oldInput } },
+      { type: "session.execution.succeeded", id: "evt_old_done" },
+    ] });
+    timeout = null;
+    send({ id: "new-turn", method: "turn/start", params: turnParams({ clientRequestId: "new-turn" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "new-turn", result: {} }));
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    expect(inputId).not.toBe(oldInput);
+    fake.messages.get("ses_1")!.push(
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_new_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    );
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: oldInput } },
+      { type: "session.execution.succeeded", id: "evt_old_done" },
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_new_ended", data: { reason: "superseded" } },
+    ] });
+
+    const boundaryCount = turnBoundaries().length;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(turnBoundaries().slice(boundaryCount)).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", details: expect.stringContaining("superseded") }));
+    expect(fake.calls.promptAsync).toBe(2);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("recovers a missed interruption after the bridge restarts", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-missed-interruption-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.emitIdleAfterPrompt = false;
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      await startLiveTurn(fake);
+      const inputId = fake.lastPrompt!.body.messageID as string;
+      fake.messages.set("ses_1", [
+        { info: { id: inputId, role: "user" }, parts: [] },
+        { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: inputId } },
+        { type: "session.execution.interrupted", id: "evt_ended", data: { reason: "inactivity" } },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume", method: "thread/resume", params: sessionParams({ providerThreadId: "ses_1" }) });
+      await flush();
+      expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+      expect(threadDeltas()).toContainEqual(expect.objectContaining({ kind: "provider.warning", details: expect.stringContaining("inactivity") }));
+      expect(fake.calls.promptAsync).toBe(1);
+      expect(fake.calls.abort).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps recovery unresolved after a missed unknown interruption until a recognized later terminal", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_unknown", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_unknown", data: { reason: "unknown" } },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_unknown", data: { reason: "unknown" } },
+      { type: "session.execution.succeeded", id: "evt_done" },
+    ] });
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: inputId })]);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not skip a missed unknown interruption to settle another user's terminal", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_unknown", role: "idle", outcome: "interrupted" }, parts: [] },
+      { info: { id: "msg_other", role: "user" }, parts: [] },
+      { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_unknown", data: { reason: "unknown" } },
+      { type: "session.inbox.delivered", data: { inboxID: "msg_other" } },
+      { type: "session.execution.succeeded", id: "evt_done" },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps recovery unresolved after a missed shutdown marker until the native continuation finishes", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_shutdown", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_shutdown", data: { reason: "shutdown" } },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_shutdown", data: { reason: "shutdown" } },
+      { type: "session.execution.succeeded", id: "evt_done" },
+    ] });
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: inputId })]);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it.each([
+    { name: "unknown", reason: "other" },
+    { name: "shutdown", reason: "shutdown" },
+    { name: "array masquerading as a reason", reason: ["user"] },
+    { name: "object masquerading as a reason", reason: { toString: (): string => "user" } },
+  ])("does not settle a missed interruption with $name evidence", async ({ reason }) => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_ended", data: { reason } },
+    ] });
+
+    const [translated] = translateV2Event(createV2EventState(), { id: "evt_ended", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason } });
+    expect(translated?.type).toBe("session.recovery.interrupted");
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it.each(["missing log", "wrong marker", "wrong input", "later input", "wrong outcome"])("does not use %s as missed interruption evidence", async scenario => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    if (scenario !== "missing log") fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: scenario === "wrong input" ? "msg_other" : inputId } },
+      ...(scenario === "later input" ? [{ type: "session.inbox.delivered", data: { inboxID: "msg_later" } }] : []),
+      { type: scenario === "wrong outcome" ? "session.execution.succeeded" : "session.execution.interrupted", id: scenario === "wrong marker" ? "evt_other" : "evt_ended", data: { reason: "user" } },
+    ] });
+
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps Stop unconfirmed when an interruption reason only stringifies to user", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_ended", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_ended", data: { reason: ["user"] } },
+    ] });
+
+    await vi.advanceTimersByTimeAsync(250);
+    send({ id: "retry", method: "turn/start", params: turnParams({ clientRequestId: "retry" }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
+    expect(threadDeltas().some(delta => /interruption confirmed/i.test(String(delta.summary)))).toBe(false);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("keeps recovery unresolved after a connection returns without execution evidence", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "partial", role: "assistant", time: { completed: 1 } }, parts: [] },
+    ]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(threadDeltas().filter(delta => delta.kind === "provider.warning" && /connection interrupted/i.test(String(delta.summary)))).toHaveLength(1);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("does not settle on an idle marker from a different execution even with the same outcome", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_old", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "user" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("recovers a terminal failure without presenting it as a stopped turn", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_failed", role: "idle", outcome: "failed", error: { name: "api", data: { message: "provider unavailable" } } }, parts: [] },
+    ]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "failed", error: { message: "provider unavailable" } });
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("ignores a terminal event whose projected marker is not yet visible and recovers when it arrives", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_latest", type: "session.execution.succeeded", data: { sessionID: "ses_1" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(turnBoundaries()).toHaveLength(0);
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_latest", role: "idle", outcome: "succeeded" }, parts: [] });
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed" });
+  });
+
+  it("recovers after a stale terminal event even when its own terminal event was missed", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: "msg_old", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: inputId, role: "user" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_old", type: "session.execution.succeeded", data: { sessionID: "ses_1" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_new", role: "idle", outcome: "succeeded" }, parts: [] });
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed" });
+  });
+
+  it("keeps recovered text from unrelated later prompts out of the original turn", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_original", role: "idle", outcome: "succeeded" }, parts: [] },
+      { info: { id: "other-user", role: "user" }, parts: [] },
+      { info: { id: "other-answer", role: "assistant" }, parts: [{ type: "text", id: "other-text", text: "not our answer" }] },
+    ]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed", providerCheckpointId: inputId });
+    expect(threadDeltas().some(delta => delta.kind === "item.textDelta" && delta.text === "not our answer")).toBe(false);
+  });
+
+  it("recovers newly persisted text even if it matches an earlier completed message", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.text.ended", data: { sessionID: "ses_1", assistantMessageID: "a1", ordinal: 0, text: "same" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "a1", role: "assistant" }, parts: [{ type: "text", id: "a1:t0", text: "same" }] },
+      { info: { id: "a2", role: "assistant" }, parts: [{ type: "text", id: "a2:t0", text: "same" }] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta" && delta.text === "same")).toHaveLength(2);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps an unknown interruption reason open even if unrelated terminal history exists", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_unknown", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "other" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retains unknown interruptions without a durable event ID until new evidence appears", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_other", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "other" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps a matching unknown interruption uncertain after disconnect until a recognized terminal arrives", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_unknown", role: "idle", outcome: "interrupted" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_unknown", data: { reason: "other" } },
+    ] });
+    for (const event of translateV2Event(createV2EventState(), { id: "evt_unknown", type: "session.execution.interrupted", data: { sessionID: "ses_1", reason: "other" } })) await ingestOpenCodeEvent(event);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(turnBoundaries()).toHaveLength(0);
+    fake.messages.get("ses_1")!.push({ info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: inputId } },
+      { type: "session.execution.interrupted", id: "evt_unknown", data: { reason: "other" } },
+      { type: "session.execution.succeeded", id: "evt_done" },
+    ] });
+    for (const event of translateV2Event(createV2EventState(), { id: "evt_done", type: "session.execution.succeeded", data: { sessionID: "ses_1" } })) await ingestOpenCodeEvent(event);
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed", providerCheckpointId: inputId })]);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("confirms a recovered pending permission only under the existing approval policy", async () => {
+    const { fake } = await startReconnectFixture();
+    writeLivePermissionMode(fixtureDir, "thr_1", "accept-edits");
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+    fake.pendingPermissions = [{ id: "p-restored", sessionID: "ses_1", permission: "bash", metadata: { command: "ls" } }];
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(messages.filter(message => message.id === "oc-perm-p-restored")).toHaveLength(1);
+    expect(fake.calls.reply).toHaveLength(0);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(threadDeltas().some(delta => delta.kind === "provider.warning" && /connection interrupted/i.test(String(delta.summary)))).toBe(false);
+  });
+
+  it("keeps recovery unresolved after a truncated history omits the original input", async () => {
+    const { fake } = await startReconnectFixture();
+    fake.messages.set("ses_1", [...Array.from({ length: 151 }, (_, index) => ({
+      info: { id: `assistant-${index}`, role: "assistant" }, parts: [],
+    })), { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] }]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps an observed background child open during shutdown and closes it on confirmed completion", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+      id: "task1", callID: "task1", type: "tool", tool: "task", sessionID: "ses_1",
+      state: { status: "running", input: { description: "child" }, metadata: { sessionID: "ses_child", background: true } },
+    } } });
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_child_shutdown", type: "session.execution.interrupted", data: { sessionID: "ses_child", reason: "shutdown" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(threadDeltas().some(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child")).toBe(false);
+    fake.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1", directory: "/tmp/a" });
+    fake.messages.set("ses_child", [{ info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] }]);
+    for (const event of translateV2Event(state, { id: "evt_child_done", type: "session.execution.succeeded", data: { sessionID: "ses_child" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    expect(threadDeltas().filter(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child")).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps a recovering background child open on idle without blocking another child", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    for (const id of ["ses_child_a", "ses_child_b"]) {
+      fake.sessions.set(id, { id, parentID: "ses_1", directory: "/tmp/a" });
+      await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+        id: `task_${id}`, callID: `task_${id}`, type: "tool", tool: "task", sessionID: "ses_1",
+        state: { status: "running", input: { description: id }, metadata: { sessionID: id, background: true } },
+      } } });
+    }
+    const closes = () => threadDeltas().filter(delta => delta.kind === "item.close" &&
+      ["ses_child_a", "ses_child_b"].includes(String((delta.item as { childRef?: string })?.childRef)));
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_child_a", reason: "shutdown" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_child_a" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_child_b" } });
+    expect(closes().map(delta => (delta.item as { childRef: string }).childRef)).toEqual(["ses_child_b"]);
+    expect(turnBoundaries()).toHaveLength(0);
+
+    fake.messages.set("ses_child_a", [{ info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] }]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_child_done", type: "session.execution.succeeded", data: { sessionID: "ses_child_a" } })) {
+      await ingestOpenCodeEvent(event);
+      await ingestOpenCodeEvent(event);
+    }
+    expect(closes().map(delta => (delta.item as { childRef: string }).childRef)).toEqual(["ses_child_b", "ses_child_a"]);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.create).toBe(1);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps a background child open after its parent finishes and the child restarts", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    fake.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1", directory: "/tmp/a" });
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+      id: "task", callID: "task", type: "tool", tool: "task", sessionID: "ses_1",
+      state: { status: "running", input: { description: "child" }, metadata: { sessionID: "ses_child", background: true } },
+    } } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(1);
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_child", reason: "shutdown" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_child" } });
+    const closes = () => threadDeltas().filter(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child");
+    expect(closes()).toHaveLength(0);
+    fake.messages.set("ses_child", [{ info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] }]);
+    for (const event of translateV2Event(createV2EventState(), { id: "evt_child_done", type: "session.execution.succeeded", data: { sessionID: "ses_child" } })) {
+      await ingestOpenCodeEvent(event);
+      await ingestOpenCodeEvent(event);
+    }
+    expect(closes()).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps a background delegation open when its separately bound child enters recovery", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    fake.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1", directory: "/tmp/a" });
+    fake.runningIds.add("ses_child");
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+      id: "task", callID: "task", type: "tool", tool: "task", sessionID: "ses_1",
+      state: { status: "running", input: { description: "child" }, metadata: { sessionID: "ses_child", background: true } },
+    } } });
+    send({ id: "bind-child", method: "thread/start", params: sessionParams({ threadId: "thr_child",
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "ses_child", bindOnly: true } } }) });
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_child", reason: "shutdown" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_child" } });
+    expect(threadDeltas().filter(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child")).toHaveLength(0);
+  });
+
+  it("emits one parent delegation close at the BB boundary while rejecting a competing child dispatch", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    fake.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1", directory: "/tmp/a" });
+    fake.messages.set("ses_child", [{ info: { id: "msg_child_input", role: "user" }, parts: [] }]);
+    fake.runningIds.add("ses_child");
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+      id: "task", callID: "task", type: "tool", tool: "task", sessionID: "ses_1",
+      state: { status: "running", input: { description: "child" }, metadata: { sessionID: "ses_child", background: true } },
+    } } });
+    send({ id: "bind-child", method: "thread/start", params: sessionParams({ threadId: "thr_child",
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "ses_child", bindOnly: true } } }) });
+    await flush();
+    send({ id: "seed-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "ses_child" }) });
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_child", reason: "shutdown" } });
+    send({ id: "competing-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "ses_child", clientRequestId: "worker" }) });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "competing-child", error: expect.anything() }));
+    expect(fake.calls.promptAsync).toBe(1);
+    fake.runningIds.delete("ses_child");
+    fake.messages.get("ses_child")!.push({ info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] });
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { inboxID: "msg_child_input" } },
+      { type: "session.execution.succeeded", id: "evt_child_done" },
+    ] });
+    const terminal = { type: "session.recovery.terminal", properties: { sessionID: "ses_child", eventId: "evt_child_done", outcome: "succeeded" } };
+    await ingestOpenCodeEvent(terminal);
+    await ingestOpenCodeEvent(terminal);
+    const perThread = (threadId: string) => messages.flatMap(message => {
+      const params = message.params as { threadId?: string; deltas?: Array<Record<string, unknown>> } | undefined;
+      return params?.threadId === threadId ? params.deltas ?? [] : [];
+    });
+    expect(perThread("thr_1").filter(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child"))
+      .toEqual([expect.objectContaining({ status: "completed", item: expect.objectContaining({ type: "delegation", background: true }) })]);
+    expect(perThread("thr_child").filter(delta => delta.kind === "turn.boundary")).toEqual([expect.objectContaining({ status: "completed" })]);
+    expect(perThread("thr_1").filter(delta => delta.kind === "turn.boundary")).toHaveLength(0);
+    expect(fake.calls.create).toBe(1);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("settles a completed child when its terminal event arrives before its history projection", async () => {
+    const fake = installFake();
+    vi.useFakeTimers();
+    fake.emitIdleAfterPrompt = false;
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await vi.advanceTimersByTimeAsync(0);
+    send({ id: "turn", method: "turn/start", params: turnParams() });
+    await vi.advanceTimersByTimeAsync(0);
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: { sessionID: "ses_1", part: {
+      id: "task1", callID: "task1", type: "tool", tool: "task", sessionID: "ses_1",
+      state: { status: "running", input: { description: "child" }, metadata: { sessionID: "ses_child", background: true } },
+    } } });
+    fake.sessions.set("ses_child", { id: "ses_child", parentID: "ses_1", directory: "/tmp/a" });
+    fake.messages.set("ses_child", []);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_child_done", type: "session.execution.succeeded", data: { sessionID: "ses_child" } })) {
+      await ingestOpenCodeEvent(event);
+    }
+    fake.messages.set("ses_child", [{ info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] }]);
+    await vi.advanceTimersByTimeAsync(800);
+    expect(threadDeltas().filter(delta => delta.kind === "item.close" && (delta.item as { childRef?: string })?.childRef === "ses_child")).toHaveLength(1);
+  });
+
+  it("keeps a recovered request open when terminal history conflicts with a pending question", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "failed", error: { name: "api", data: { message: "error" } } }, parts: [] },
+    ]);
+    fake.client.listPendingQuestions = async () => [{
+      id: "q-pending", sessionID: "ses_1", questions: [{ question: "Proceed?", options: [{ label: "Yes" }] }],
+    }];
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(messages.filter(message => message.id === "oc-q-q-pending")).toHaveLength(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps recovered output in order when live output arrives during history reconciliation", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const history = [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "a1", role: "assistant" }, parts: [{ type: "text", id: "a1:t0", text: "missed" }] },
+    ];
+    fake.messages.set("ses_1", history);
+    let release!: () => void;
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const read = fake.client.sessionMessages;
+    let blocked = true;
+    fake.client.sessionMessages = async (...args) => {
+      if (blocked && args[0] === "ses_1") { blocked = false; reading(); await wait; }
+      return read(...args);
+    };
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    await started;
+    fake.emit({ type: "session.next.text.ended", properties: { sessionID: "ses_1", textID: "a2:t0", text: "live" } });
+    await vi.advanceTimersByTimeAsync(0);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["missed", "live"]);
+  });
+
+  it("does not duplicate output already present in both recovery history and buffered live events", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "a1", role: "assistant" }, parts: [{ type: "text", id: "a1:t0", text: "hello" }] },
+    ]);
+    let release!: () => void;
+    let reading!: () => void;
+    const started = new Promise<void>(resolve => { reading = resolve; });
+    const wait = new Promise<void>(resolve => { release = resolve; });
+    const read = fake.client.sessionMessages;
+    let blocked = true;
+    fake.client.sessionMessages = async (...args) => {
+      if (blocked && args[0] === "ses_1") { blocked = false; reading(); await wait; }
+      return read(...args);
+    };
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    await started;
+    fake.emit({ type: "session.next.text.delta", properties: { sessionID: "ses_1", textID: "a1:t0", delta: "hello" } });
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["hello"]);
+  });
+
+  it("keeps recovery diagnostics free of message contents", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const sensitive = "SECRET_RECOVERY_SENTINEL";
+    await ingestOpenCodeEvent({ type: "session.next.text.ended", properties: { sessionID: "ses_1", textID: "a1:t0", text: sensitive } });
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "a1", role: "assistant" }, parts: [{ type: "text", id: "a1:t0", text: sensitive }] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(recentUnknownLogLines().join("\n")).not.toContain(sensitive);
+  });
+
+  it("keeps recovery open when the pending interaction snapshot is unavailable", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.listPendingQuestions = async () => { throw new Error("unavailable"); };
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not settle a prompt whose acceptance was never confirmed when unrelated work is active", async () => {
+    const fake = installFake();
+    fake.promptImpl = async () => { throw new Error("connection lost after send"); };
+    await startLiveTurn(fake);
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.runningIds.add("ses_1");
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "other-user", role: "user" }, parts: [] },
+    ]);
+    vi.useFakeTimers();
+    await vi.advanceTimersByTimeAsync(250);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("rejects an idle marker when the retained execution log shows it belongs to older work", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_old", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.execution.succeeded", data: { sessionID: "ses_1" } },
+      { type: "session.inbox.delivered", data: { sessionID: "ses_1", inboxID: inputId } },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("uses retained execution history to confirm the matching outcome", async () => {
+    const { fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: inputId, role: "user" }, parts: [] },
+      { info: { id: "msg_end", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    fake.client.sessionLog = async () => ({ retained: true, events: [
+      { type: "session.inbox.delivered", data: { sessionID: "ses_1", inboxID: inputId } },
+      { id: "evt_end", type: "session.execution.succeeded", data: { sessionID: "ses_1" } },
+    ] });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed", providerCheckpointId: inputId });
+  });
+
+  it("retains live turns when the event stream and health temporarily fail", async () => {
+    const { fake, attach } = await startReconnectFixture();
+    fake.healthy = false;
+    const before = fake.calls.subscribe;
     messages.length = 0;
     await ingestOpenCodeEvent({ type: "server.disconnected" });
-    expect(
-      messages.some((message) => {
-        const deltas = (message.params as { deltas?: Array<{ kind: string; status?: string }> })
-          ?.deltas;
-        return deltas?.some(
-          (delta) => delta.kind === "turn.boundary" && delta.status === "failed",
-        );
-      }),
-    ).toBe(true);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fake.calls.subscribe).toBe(before);
+    fake.healthy = true;
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attach).toHaveBeenCalledTimes(3);
+    expect(fake.calls.subscribe).toBe(before + 1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  async function startReconnectFixture(getRecoveryTimeoutSeconds?: () => number | null) {
+    const fake = createFakeOpenCode();
+    const attach = vi.fn(async () => ({ url: fake.client.url, pid: 1, port: 9 }));
+    resetBridgeForTests({ acquire: () => fake.client, attach, write: (message) => messages.push(message), getRecoveryTimeoutSeconds });
+    await startLiveTurn(fake);
+    vi.useFakeTimers();
+    return { fake, attach };
+  }
+
+  it("ends the wait once on confirmed connection loss when the timeout is zero", async () => {
+    const { fake, attach } = await startReconnectFixture(() => 0);
+    attach.mockRejectedValue(new Error("unavailable"));
+    messages.length = 0;
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(threadDeltas()).toContainEqual(expect.objectContaining({
+      kind: "provider.warning",
+      details: expect.stringMatching(/may still be (running|working).*check/i),
+    }));
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("ignores a late question after expiry rather than rejecting it remotely", async () => {
+    const { fake } = await startReconnectFixture(() => 0);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(300);
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "late-question", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    } });
+    expect(fake.calls.questionReject).toHaveLength(0);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("starts the timeout for a shutdown interruption before the stream is lost", async () => {
+    await startReconnectFixture(() => 2);
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    await vi.advanceTimersByTimeAsync(1999);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it.each([true, false])("clears the shutdown deadline only for confirmed activity (running=%s)", async running => {
+    const { fake } = await startReconnectFixture(() => 2);
+    fake.messages.set("ses_1", [{ info: { id: fake.lastPrompt!.body.messageID, role: "user" }, parts: [] }]);
+    const state = createV2EventState();
+    for (const type of ["session.execution.interrupted", "session.execution.started"]) {
+      for (const event of translateV2Event(state, { type, data: { sessionID: "ses_1", reason: "shutdown" } })) {
+        await ingestOpenCodeEvent(event);
+      }
+    }
+    if (running) fake.runningIds.add("ses_1");
+    await syncLiveTurnParts("ses_1");
+    await vi.advanceTimersByTimeAsync(2001);
+    expect(turnBoundaries()).toHaveLength(running ? 0 : 1);
+  });
+
+  it("does not mistake transient idle after shutdown for a completed turn", async () => {
+    await startReconnectFixture(() => 5);
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "ses_1", reason: "shutdown" } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not retry or reopen an expired turn when a late prompt request fails", async () => {
+    const fake = createFakeOpenCode();
+    let rejectPrompt!: (error: Error) => void;
+    fake.promptImpl = () => new Promise((_resolve, reject) => { rejectPrompt = reject; });
+    resetBridgeForTests({ acquire: () => fake.client,
+      attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }),
+      write: message => messages.push(message), getRecoveryTimeoutSeconds: () => 0 });
+    await startLiveTurn(fake);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    expect(turnBoundaries()).toHaveLength(1);
+    rejectPrompt(new Error("request rejected"));
+    await flush();
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(fake.calls.abort).toBe(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("keeps the first deadline across a short reconnection and honors an extension", async () => {
+    let seconds: number | null = 20;
+    const { attach } = await startReconnectFixture(() => seconds);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(5000);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    attach.mockRejectedValue(new Error("unavailable"));
+    await vi.advanceTimersByTimeAsync(10000);
+    seconds = 30;
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(9999);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("restarts the outage clock after ten stable seconds when connectivity drops again", async () => {
+    const { attach, fake } = await startReconnectFixture(() => 30);
+    fake.runningIds.add("ses_1");
+    fake.messages.set("ses_1", [{ info: { id: fake.lastPrompt!.body.messageID, role: "user" }, parts: [] }]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(10_500);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    attach.mockRejectedValue(new Error("unavailable"));
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("retains the first outage clock if confirmed work reconnects for less than ten seconds", async () => {
+    const { attach, fake } = await startReconnectFixture(() => 20);
+    fake.runningIds.add("ses_1");
+    fake.messages.set("ses_1", [{ info: { id: fake.lastPrompt!.body.messageID, role: "user" }, parts: [] }]);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(5000);
+    fake.runningIds.delete("ses_1");
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    attach.mockRejectedValue(new Error("unavailable"));
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("keeps timing an unresolved turn even after the transport is stable", async () => {
+    await startReconnectFixture(() => 15);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(14_999);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("resets a stable outage clock when activity is confirmed after the stability timer", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-late-recovery-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.emitIdleAfterPrompt = false;
+      const attach = vi.fn(async () => ({ url: fake.client.url, pid: 1, port: 9 }));
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client, attach,
+        getRecoveryTimeoutSeconds: () => 20, write: message => messages.push(message) });
+      boot();
+      await startLiveTurn(fake);
+      const inputId = fake.lastPrompt!.body.messageID as string;
+      fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+      const record = join(dataDir, "turn-recovery", `${createHash("sha256").update("thr_1").digest("hex")}.json`);
+      vi.useFakeTimers();
+
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      const since = JSON.parse(readFileSync(record, "utf8")).since;
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(JSON.parse(readFileSync(record, "utf8")).since).toBe(since);
+      expect(turnBoundaries()).toHaveLength(0);
+
+      fake.runningIds.add("ses_1");
+      await syncLiveTurnParts("ses_1");
+      expect(JSON.parse(readFileSync(record, "utf8"))).not.toHaveProperty("since");
+      expect(turnBoundaries()).toHaveLength(0);
+
+      fake.runningIds.delete("ses_1");
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      attach.mockRejectedValue(new Error("unavailable"));
+      expect(JSON.parse(readFileSync(record, "utf8")).since).toBe(Date.now());
+      await vi.advanceTimersByTimeAsync(19_999);
+      expect(turnBoundaries()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+      expect(fake.calls.promptAsync).toBe(1);
+      expect(fake.calls.abort).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains an unresolved deadline after stable connectivity across a plugin restart", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-unresolved-restart-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.emitIdleAfterPrompt = false;
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }),
+        getRecoveryTimeoutSeconds: () => 20, write: message => messages.push(message) });
+      boot();
+      await startLiveTurn(fake);
+      const inputId = fake.lastPrompt!.body.messageID as string;
+      fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+      const record = join(dataDir, "turn-recovery", `${createHash("sha256").update("thr_1").digest("hex")}.json`);
+      vi.useFakeTimers();
+
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      const since = JSON.parse(readFileSync(record, "utf8")).since;
+      await vi.advanceTimersByTimeAsync(10_500);
+      expect(JSON.parse(readFileSync(record, "utf8")).since).toBe(since);
+      boot();
+      send({ id: "resume-after-stable", method: "thread/resume", params: sessionParams({ providerThreadId: "ses_1" }) });
+      await vi.advanceTimersByTimeAsync(0);
+      await vi.advanceTimersByTimeAsync(9_499);
+      expect(turnBoundaries()).toHaveLength(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "interrupted", providerCheckpointId: inputId })]);
+      expect(fake.calls.promptAsync).toBe(1);
+      expect(fake.calls.abort).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("retains an unresolved deadline when the stable transport drops again", async () => {
+    const { attach } = await startReconnectFixture(() => 20);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(10_500);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    attach.mockRejectedValue(new Error("unavailable"));
+    await vi.advanceTimersByTimeAsync(9_499);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(turnBoundaries()).toHaveLength(1);
+  });
+
+  it("does not resurrect a reset outage clock after a plugin restart", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-cleared-restart-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.emitIdleAfterPrompt = false;
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }),
+        getRecoveryTimeoutSeconds: () => 20, write: message => messages.push(message) });
+      boot();
+      await startLiveTurn(fake);
+      const inputId = fake.lastPrompt!.body.messageID as string;
+      fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+      const record = join(dataDir, "turn-recovery", `${createHash("sha256").update("thr_1").digest("hex")}.json`);
+      vi.useFakeTimers();
+
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      await vi.advanceTimersByTimeAsync(10_500);
+      fake.runningIds.add("ses_1");
+      await syncLiveTurnParts("ses_1");
+      expect(JSON.parse(readFileSync(record, "utf8"))).not.toHaveProperty("since");
+      boot();
+      await vi.advanceTimersByTimeAsync(11_000);
+      send({ id: "resume-after-reset", method: "thread/resume", params: sessionParams({ providerThreadId: "ses_1" }) });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(messages).toContainEqual(expect.objectContaining({ id: "resume-after-reset", result: expect.anything() }));
+      expect(turnBoundaries()).toHaveLength(0);
+      expect(fake.calls.promptAsync).toBe(1);
+      expect(fake.calls.abort).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps waiting without a deadline by default", async () => {
+    const { attach } = await startReconnectFixture();
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not expire a confirmed pending question after reattachment", async () => {
+    const { fake } = await startReconnectFixture(() => 5);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(300);
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "que_timeout", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.abort).toBe(0);
+  });
+
+  it("applies a shorter live setting immediately against elapsed outage time", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "timeout-"));
+    try {
+      const { attach } = await startReconnectFixture(() => readRecoveryTimeout(dir));
+      attach.mockRejectedValue(new Error("unavailable"));
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(turnBoundaries()).toHaveLength(0);
+      await hostEntry.handlers.setRecoveryTimeout({ seconds: "3" }, { experimental_paths: { dataDir: dir, tempDir: dir } } as never);
+      await vi.advanceTimersByTimeAsync(100);
+      expect(turnBoundaries()).toHaveLength(1);
+    } finally { rmSync(dir, { recursive: true, force: true }); }
+  });
+
+  it("increases delays across short-lived streams and resets after stable recovery", async () => {
+    const { attach } = await startReconnectFixture();
+    for (const delay of [250, 500, 1000, 2000, 4000, 8000, 10000, 10000, 250]) {
+      const before = attach.mock.calls.length;
+      await ingestOpenCodeEvent({ type: "server.disconnected" });
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(attach).toHaveBeenCalledTimes(before);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(attach).toHaveBeenCalledTimes(before + 1);
+      await vi.advanceTimersByTimeAsync(before === 8 ? 10001 : 15);
+    }
+  });
+
+  it("stops polling an idle bridge and rediscovers on the next request", async () => {
+    const fake = createFakeOpenCode();
+    const endpoint = { url: fake.client.url, pid: 1, port: 9 };
+    const attach = vi.fn(async () => endpoint);
+    resetBridgeForTests({ acquire: () => fake.client, attach, write: message => messages.push(message) });
+    send({ id: "first", method: "thread/start", params: sessionParams() });
+    await flush();
+    vi.useFakeTimers();
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(attach).toHaveBeenCalledTimes(9);
+    attach.mockResolvedValue(endpoint);
+    send({ id: "second", method: "thread/start", params: sessionParams({ threadId: "next" }) });
+    await vi.advanceTimersByTimeAsync(50);
+    expect(attach).toHaveBeenCalledTimes(10);
+    expect(messages).toContainEqual(expect.objectContaining({ id: "second", result: expect.anything() }));
+  });
+
+  it("subscribes on the new port and suppresses warnings after a brief outage", async () => {
+    const old = createFakeOpenCode();
+    const replacement = createFakeOpenCode();
+    const url = "http://127.0.0.1:39123";
+    const attach = vi.fn(async () => ({ url, port: 39123, pid: 2 }))
+      .mockResolvedValueOnce({ url: old.client.url, port: 9, pid: 1 });
+    resetBridgeForTests({ acquire: target => target === url ? replacement.client : old.client,
+      attach, write: message => messages.push(message) });
+    await startLiveTurn(old);
+    replacement.sessions.set("ses_1", { id: "ses_1", directory: "/tmp/a" });
+    replacement.messages.set("ses_1", [{ info: { id: old.lastPrompt!.body.messageID, role: "user" }, parts: [] }]);
+    replacement.runningIds.add("ses_1");
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(replacement.calls.subscribe).toBe(1);
+    expect(replacement.calls.promptAsync).toBe(0);
+    expect(threadDeltas().some(delta => delta.kind === "provider.warning")).toBe(false);
+  });
+
+  it("warns once during a long outage without requesting a restart or closing the turn", async () => {
+    const { attach } = await startReconnectFixture();
+    messages.length = 0;
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    const warnings = () => threadDeltas().filter(delta => delta.kind === "provider.warning");
+    await vi.advanceTimersByTimeAsync(14999);
+    expect(warnings()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(warnings()).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60000);
+    expect(warnings()).toHaveLength(1);
+    expect(messages.some(message => message.method === "provider/recovery")).toBe(false);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("rearms the warning after a stable connection and cancels retries on disposal", async () => {
+    const { attach, fake } = await startReconnectFixture();
+    const inputId = fake.lastPrompt!.body.messageID as string;
+    const warnings = () => threadDeltas().filter(delta => delta.kind === "provider.warning");
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(warnings()).toHaveLength(1);
+    fake.messages.set("ses_1", [{ info: { id: inputId, role: "user" }, parts: [] }]);
+    fake.runningIds.add("ses_1");
+    attach.mockResolvedValue({ url: fake.client.url, pid: 1, port: 9 });
+    await vi.advanceTimersByTimeAsync(11_000);
+    const warningsAfterRecovery = warnings().length;
+    attach.mockRejectedValue(new Error("unavailable"));
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(warnings()).toHaveLength(warningsAfterRecovery + 1);
+    const count = attach.mock.calls.length;
+    resetBridgeForTests({ attach });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(attach).toHaveBeenCalledTimes(count);
+  });
+
+  it("rediscovers with backoff and restores SSE without replaying a live prompt", async () => {
+    const { fake, attach } = await startReconnectFixture();
+    const sent = fake.calls.promptAsync;
+    const before = fake.calls.subscribe;
+    messages.length = 0;
+    attach.mockRejectedValueOnce(new Error("unavailable"));
+    await Promise.all([
+      ingestOpenCodeEvent({ type: "server.disconnected" }),
+      ingestOpenCodeEvent({ type: "server.disconnected" }),
+    ]);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(attach).toHaveBeenCalledTimes(2);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attach).toHaveBeenCalledTimes(3);
+    expect(fake.calls.subscribe).toBe(before + 1);
+    expect(fake.calls.promptAsync).toBe(sent);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retries when the replacement stream disconnects during subscription", async () => {
+    const { fake, attach } = await startReconnectFixture();
+    const subscribe = fake.client.subscribe;
+    let first = true;
+    fake.client.subscribe = async (handler, directory) => {
+      const sub = await subscribe(handler, directory);
+      if (first) {
+        first = false;
+        handler({ type: "server.disconnected" });
+      }
+      return sub;
+    };
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(attach).toHaveBeenCalledTimes(3);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("retries a rejected first subscription without needing a disconnect event", async () => {
+    const fake = installFake();
+    const subscribe = vi.spyOn(fake.client, "subscribe").mockRejectedValueOnce(new Error("unavailable"));
+    vi.useFakeTimers();
+    send({ id: "first", method: "thread/start", params: sessionParams() });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(subscribe).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(subscribe).toHaveBeenCalledTimes(2);
+    expect(fake.calls.create).toBe(1);
+  });
+
+  it("delivers an answer arriving during history reconciliation after reconnect", async () => {
+    const { fake } = await startReconnectFixture();
+    const reply = vi.spyOn(fake.client, "replyQuestion");
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "que_1", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    const read = fake.client.sessionMessages;
+    const duringRead = vi.spyOn(fake.client, "sessionMessages").mockImplementationOnce(async (...params) => {
+      send({ id: "oc-q-que_1", result: {
+        kind: "user_answer", answers: { "que_1:q1": { selected: ["Yes"] } },
+      } });
+      return read(...params);
+    });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(duringRead).toHaveBeenCalled();
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not resend an ambiguously delivered initial prompt", async () => {
+    const fake = installFake();
+    fake.promptImpl = async () => { throw new Error("session.prompt timed out after 30000ms"); };
+    await startLiveTurn(fake);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.lastPrompt?.body.messageID).toBeTypeOf("string");
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(1);
+  });
+
+  it("reconciles an accepted prompt and missed idle only after an authoritative terminal marker", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const messageID = fake.lastPrompt!.body.messageID as string;
+    fake.messages.set("ses_1", [
+      { info: { id: messageID, role: "user" }, parts: [] },
+      { info: { id: "assistant_done", role: "assistant", time: { completed: Date.now() } }, parts: [{ type: "text", id: "done", text: "done" }] },
+      { info: { id: "terminal", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fake.calls.promptAsync).toBe(1);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed" });
   });
 
   it("auto-approves only under full and writes once (ISC-35)", async () => {
@@ -3123,7 +5654,7 @@ describe("provider bridge", () => {
       }),
     });
     await flush();
-    writeLivePermissionMode("/tmp/bb-oc-bridge-test", "thr_1", "full");
+    writeLivePermissionMode(fixtureDir, "thr_1", "full");
     await ingestOpenCodeEvent({
       type: "permission.asked",
       properties: {
@@ -3152,7 +5683,7 @@ describe("provider bridge", () => {
       params: turnParams(),
     });
     await flush();
-    writeLivePermissionMode("/tmp/bb-oc-bridge-test", "thr_1", "accept-edits");
+    writeLivePermissionMode(fixtureDir, "thr_1", "accept-edits");
     await ingestOpenCodeEvent({
       type: "permission.asked",
       properties: {
@@ -3552,7 +6083,228 @@ describe("provider bridge", () => {
     expect(fake.lastQuestionDirectory).toBe("/tmp/a");
   });
 
-  it("fails the turn when an OpenCode question reply fails", async () => {
+  it("delivers an offline question answer once when the connection returns", async () => {
+    const fake = installFake();
+    const reply = vi.fn(async () => undefined);
+    fake.client.replyQuestion = reply;
+    await startLiveTurn(fake);
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: {
+      id: "que_1", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }, { label: "No" }] }],
+    } });
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    const answer = { id: "oc-q-que_1", result: {
+      kind: "user_answer", answers: { "que_1:q1": { selected: ["Yes"] } },
+    } };
+    send(answer);
+    send(answer);
+    expect(reply).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retries a saved question only while the same request remains pending across repeated failures", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const ask = {
+      id: "que_retry", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    };
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: ask });
+    const reply = vi.fn(async () => {
+      if (reply.mock.calls.length < 3) throw new Error("connection lost");
+    });
+    const list = vi.fn(async () => {
+      if (list.mock.calls.length === 1) throw new Error("connection lost while checking");
+      return [ask];
+    });
+    fake.client.replyQuestion = reply;
+    fake.client.listPendingQuestions = list;
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    const answer = { id: "oc-q-que_retry", result: {
+      kind: "user_answer", answers: { "que_retry:q1": { selected: ["Yes"] } },
+    } };
+    send(answer);
+    send(answer);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(reply).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reply).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(reply).toHaveBeenCalledTimes(3);
+    expect(list).toHaveBeenCalledTimes(4); // Includes discovery of missed questions.
+    expect(reply.mock.calls.every((args) => JSON.stringify(args).includes('"Yes"'))).toBe(true);
+    expect(fake.calls.questionReject).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+    send(answer);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reply).toHaveBeenCalledTimes(3);
+  });
+
+  it("keeps an in-flight answer across a reconnect without concurrent or duplicate sends", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const ask = {
+      id: "que_inflight", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    };
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: ask });
+    let rejectWrite!: (error: Error) => void;
+    const reply = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectWrite = reject; }));
+    const list = vi.fn(async () => [ask]);
+    fake.client.replyQuestion = reply;
+    fake.client.listPendingQuestions = list;
+    vi.useFakeTimers();
+    send({ id: "oc-q-que_inflight", result: {
+      kind: "user_answer", answers: { "que_inflight:q1": { selected: ["Yes"] } },
+    } });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(reply).toHaveBeenCalledTimes(1);
+    rejectWrite(new Error("old write failed"));
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(2); // Includes discovery of missed questions.
+    expect(fake.calls.questionReject).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("does not repeat a question answer when the server accepted it but the reply was lost", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const ask = {
+      id: "que_accepted", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    };
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: ask });
+    const reply = vi.fn(async () => { throw new Error("response lost"); });
+    const list = vi.fn(async () => [{ ...ask, id: "another_question" }]);
+    fake.client.replyQuestion = reply;
+    fake.client.listPendingQuestions = list;
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "oc-q-que_accepted", result: {
+      kind: "user_answer", answers: { "que_accepted:q1": { selected: ["Yes"] } },
+    } });
+    await vi.advanceTimersByTimeAsync(750);
+    expect(reply).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenCalledTimes(2); // Includes discovery of missed questions.
+    expect(fake.calls.questionReject).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retains an uncertain answer when the pending snapshot is invalid", async () => {
+    const fake = installFake();
+    await startLiveTurn(fake);
+    const ask = {
+      id: "que_invalid", sessionID: "ses_1",
+      questions: [{ question: "Continue?", options: [{ label: "Yes" }] }],
+    };
+    await ingestOpenCodeEvent({ type: "question.v2.asked", properties: ask });
+    const reply = vi.fn(async () => {
+      if (reply.mock.calls.length === 1) throw new Error("response lost");
+    });
+    const list = vi.fn(async (): Promise<unknown[]> =>
+      list.mock.calls.length === 1 ? [{}] : [ask]);
+    fake.client.replyQuestion = reply;
+    fake.client.listPendingQuestions = list;
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "oc-q-que_invalid", result: {
+      kind: "user_answer", answers: { "que_invalid:q1": { selected: ["Yes"] } },
+    } });
+    await vi.advanceTimersByTimeAsync(750);
+    expect(reply).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenCalledTimes(3); // Includes discovery of missed questions.
+    expect(fake.calls.questionReject).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it.each([false, true])("reconciles an offline permission through repeated drops (accepted=%s)", async (accepted) => {
+    const fake = installFake();
+    writeLivePermissionMode(fixtureDir, "thr_1", "accept-edits");
+    await startLiveTurn(fake);
+    const ask = { id: "p_retry", sessionID: "ses_1", permission: "bash", metadata: { command: "ls" } };
+    await ingestOpenCodeEvent({ type: "permission.asked", properties: ask });
+    const reply = vi.fn(async (_args: Parameters<FakeOpenCode["client"]["replyPermission"]>[0]) => {
+      if (reply.mock.calls.length === 1) throw new Error("response lost");
+    });
+    const other = { ...ask, id: "p_other" };
+    const list = vi.fn(async () => {
+      if (list.mock.calls.length === 1) throw new Error("list unavailable");
+      return accepted ? [other] : [ask];
+    });
+    fake.client.replyPermission = reply;
+    fake.client.listPendingPermissions = list;
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    const answer = { id: "oc-perm-p_retry", result: { decision: "allow_once" } };
+    send(answer);
+    send(answer);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(reply).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(reply).toHaveBeenCalledTimes(1);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reply).toHaveBeenCalledTimes(accepted ? 1 : 2);
+    expect(reply.mock.calls.every(([args]) => args.reply === "once")).toBe(true);
+    expect(turnBoundaries()).toHaveLength(0);
+    send(answer);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(reply).toHaveBeenCalledTimes(accepted ? 1 : 2);
+  });
+
+  it("does not lose a different buffered permission when a sibling tool is rejected", async () => {
+    const fake = installFake();
+    writeLivePermissionMode(fixtureDir, "thr_1", "accept-edits");
+    await startLiveTurn(fake);
+    const ask = { id: "p_other", sessionID: "ses_1", permission: "bash", metadata: { command: "pwd" } };
+    await ingestOpenCodeEvent({ type: "permission.asked", properties: ask });
+    vi.useFakeTimers();
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    send({ id: "oc-perm-p_other", result: { decision: "allow_once" } });
+    await ingestOpenCodeEvent({ type: "message.part.updated", properties: {
+      sessionID: "ses_1", part: { type: "tool", tool: "bash", state: { status: "error", error: "rejected permission" } },
+    } });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fake.calls.reply).toEqual([{ requestID: "p_other", reply: "once" }]);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retains a permission answer received while idle is checking the card", async () => {
+    const fake = installFake();
+    writeLivePermissionMode(fixtureDir, "thr_1", "accept-edits");
+    await startLiveTurn(fake);
+    const ask = { id: "p_idle", sessionID: "ses_1", permission: "bash", metadata: { command: "pwd" } };
+    await ingestOpenCodeEvent({ type: "permission.asked", properties: ask });
+    let finishList!: (asks: unknown[]) => void;
+    fake.client.listPendingPermissions = () => new Promise((resolve) => { finishList = resolve; });
+    let rejectReply!: (error: Error) => void;
+    const reply = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectReply = reject; }));
+    fake.client.replyPermission = reply;
+    vi.useFakeTimers();
+    const idle = ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    send({ id: "oc-perm-p_idle", result: { decision: "allow_once" } });
+    finishList([]);
+    await idle;
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(reply).toHaveBeenCalledTimes(1);
+    fake.client.listPendingPermissions = async () => [ask];
+    rejectReply(new Error("response lost"));
+    await vi.advanceTimersByTimeAsync(250);
+    expect(reply).toHaveBeenCalledTimes(2);
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("retains a failed question reply without rejecting the question or failing the turn", async () => {
     const fake = installFake();
     fake.promptImpl = () => new Promise(() => undefined);
     fake.client.replyQuestion = async () => {
@@ -3583,22 +6335,8 @@ describe("provider bridge", () => {
       },
     });
     await flush();
-    expect(fake.calls.questionReject).toEqual(["que_1"]);
-    expect(messages).toContainEqual(
-      expect.objectContaining({
-        params: expect.objectContaining({
-          deltas: expect.arrayContaining([
-            expect.objectContaining({
-              kind: "turn.boundary",
-              status: "failed",
-              error: {
-                message: "Could not answer OpenCode question: reply unavailable",
-              },
-            }),
-          ]),
-        }),
-      }),
-    );
+    expect(fake.calls.questionReject).toEqual([]);
+    expect(turnBoundaries()).toHaveLength(0);
   });
 
   it("routes a listed /command through session.command (ISC-81)", async () => {
@@ -3620,6 +6358,138 @@ describe("provider bridge", () => {
         body: { command: "init", arguments: "repo", agent: "build" },
       },
     ]);
+  });
+
+  it("reconciles an acknowledged slash command after losing the idle event", async () => {
+    const fake = installFake();
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    fake.messages.set("ses_1", [{ info: { id: "old", role: "assistant" }, parts: [] }]);
+    fake.client.sessionCommand = async () => {
+      fake.calls.command.push({ id: "ses_1", body: { command: "init" } });
+      fake.messages.get("ses_1")!.push(
+        { info: { id: "cmd_user", role: "user" }, parts: [] },
+        { info: { id: "cmd_assistant", role: "assistant", time: { completed: 2 } }, parts: [] },
+        { info: { id: "cmd_terminal", role: "idle", outcome: "succeeded" }, parts: [] },
+      );
+    };
+    vi.useFakeTimers();
+    send({ id: "turn", method: "turn/start", params: turnParams({
+      input: [{ type: "text", text: "/init repo", mentions: [] }],
+    }) });
+    await vi.advanceTimersByTimeAsync(0);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(fake.calls.command).toHaveLength(1);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(turnBoundaries()).toHaveLength(1);
+    expect(turnBoundaries()[0]).toMatchObject({ status: "completed", providerCheckpointId: "cmd_user" });
+  });
+
+  it("does not repeat an accepted slash command across disconnects when its identity is unavailable", async () => {
+    const fake = installFake();
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    fake.messages.set("ses_1", [
+      { info: { id: "old_user", role: "user" }, parts: [] },
+      { info: { id: "old_assistant", role: "assistant", time: { completed: 1 } }, parts: [] },
+    ]);
+    const command = vi.fn(async () => {
+      fake.messages.get("ses_1")!.push(
+        { info: { id: "cmd_user", role: "user" }, parts: [{ type: "text", text: "/init repo" }] },
+        { info: { id: "cmd_assistant", role: "assistant", time: { completed: 2 } }, parts: [{ type: "text", id: "cmd_text", text: "initialized" }] },
+      );
+      throw new Error("response lost");
+    });
+    fake.client.sessionCommand = command;
+    let historyFailures = 2;
+    const originalMessages = fake.client.sessionMessages;
+    fake.client.sessionMessages = async (...args) => {
+      if (command.mock.calls.length && historyFailures-- > 0) throw new Error("disconnected again");
+      return originalMessages(...args);
+    };
+    vi.useFakeTimers();
+    send({ id: "turn", method: "turn/start", params: turnParams({
+      input: [{ type: "text", text: "/init repo", mentions: [] }],
+    }) });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(turnBoundaries()).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(800);
+    await syncLiveTurnParts("ses_1");
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "session.status", properties: { sessionID: "ses_1", status: { type: "busy" } } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+  });
+
+  it("keeps an ambiguous slash command open when only older history and idle are visible", async () => {
+    const fake = installFake();
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    fake.messages.set("ses_1", [
+      { info: { id: "old_user", role: "user" }, parts: [] },
+      { info: { id: "old_assistant", role: "assistant", time: { completed: 1 } }, parts: [] },
+    ]);
+    const command = vi.fn(async () => { throw new Error("response lost"); });
+    fake.client.sessionCommand = command;
+    vi.useFakeTimers();
+    send({ id: "turn", method: "turn/start", params: turnParams({
+      input: [{ type: "text", text: "/init repo", mentions: [] }],
+    }) });
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(250);
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(turnBoundaries()).toHaveLength(0);
+    fake.messages.get("ses_1")!.push(
+      { info: { id: "cmd_user", role: "user" }, parts: [] },
+      { info: { id: "cmd_assistant", role: "assistant", time: { completed: 2 } }, parts: [] },
+    );
+    await syncLiveTurnParts("ses_1");
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "session.status", properties: { sessionID: "ses_1", status: { type: "busy" } } });
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(command).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not infer an ambiguous slash command from unrelated activity across another disconnection", async () => {
+    const fake = installFake();
+    send({ id: "start", method: "thread/start", params: sessionParams() });
+    await flush();
+    fake.messages.set("ses_1", [{ info: { id: "old", role: "assistant" }, parts: [] }]);
+    const command = vi.fn(async () => { throw new Error("response lost"); });
+    fake.client.sessionCommand = command;
+    vi.useFakeTimers();
+    send({ id: "turn", method: "turn/start", params: turnParams({
+      input: [{ type: "text", text: "/init repo", mentions: [] }],
+    }) });
+    await vi.advanceTimersByTimeAsync(0);
+    fake.runningIds.add("ses_1");
+    fake.messages.get("ses_1")!.push({ info: { id: "cmd_user", role: "user" }, parts: [] });
+    await vi.advanceTimersByTimeAsync(250);
+    expect(turnBoundaries()).toHaveLength(0);
+    await ingestOpenCodeEvent({ type: "server.disconnected" });
+    fake.runningIds.delete("ses_1");
+    fake.messages.get("ses_1")!.push({
+      info: { id: "cmd_assistant", role: "assistant", time: { completed: 2 } }, parts: [],
+    });
+    await vi.advanceTimersByTimeAsync(500);
+    await syncLiveTurnParts("ses_1");
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(turnBoundaries()).toHaveLength(0);
   });
 
   it("posts the composer model on listed session.command", async () => {
@@ -3687,6 +6557,14 @@ describe("provider bridge", () => {
     expect(fake.calls.command).toEqual([]);
     expect(fake.lastPrompt?.body).toMatchObject({
       parts: [{ type: "text", text: "/not-a-command" }],
+    });
+  });
+
+  it("advertises skills configuration before accepting BB skill roots", async () => {
+    installFake();
+    send({ id: "initialize", method: "initialize", params: {} });
+    expect(messages.find((message) => message.id === "initialize")).toMatchObject({
+      result: { capabilities: { skills: { configure: true } } },
     });
   });
 
@@ -4159,6 +7037,349 @@ describe("provider bridge", () => {
     expect(afterIdle).toContain("turn.boundary");
   });
 
+  it("does not dispatch another worker into a bind-only child during recovery", async () => {
+    const fake = installFake();
+    fake.runningIds.add("child");
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+    fake.messages.set("child", [{ info: { id: "child_input", role: "user" }, parts: [] }]);
+    send({ id: "start-child", method: "thread/start", params: sessionParams({
+      threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+    }) });
+    await flush();
+    send({ id: "seed-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child" }) });
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+    send({ id: "retry-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child", clientRequestId: "retry" }) });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "retry-child", error: expect.objectContaining({ message: expect.stringMatching(/active|queued/i) }) }));
+    expect(turnBoundaries()).toHaveLength(0);
+    expect(fake.calls.promptAsync).toBe(0);
+    expect(fake.calls.create).toBe(0);
+  });
+
+  it("keeps a bound child open through reconnect until its recovered terminal is visible", async () => {
+    const fake = installFake();
+    fake.runningIds.add("child");
+    fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+    fake.messages.set("child", [{ info: { id: "child_input", role: "user" }, parts: [] }]);
+    send({ id: "start-child", method: "thread/start", params: sessionParams({
+      threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+      options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+    }) });
+    await flush();
+    send({ id: "seed-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child" }) });
+    await flush();
+    await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+    fake.runningIds.delete("child");
+    fake.messages.set("child", [
+      { info: { id: "child_input", role: "user" }, parts: [] },
+      { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "working" }] },
+    ]);
+    await syncLiveTurnParts("child");
+    expect(turnBoundaries()).toHaveLength(0);
+    fake.messages.set("child", [
+      ...fake.messages.get("child")!,
+      { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+    ]);
+    const state = createV2EventState();
+    for (const event of translateV2Event(state, { id: "evt_done", type: "session.execution.succeeded", data: { sessionID: "child" } })) {
+      await ingestOpenCodeEvent(event);
+      await ingestOpenCodeEvent(event);
+    }
+    expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed" })]);
+    expect(fake.calls.promptAsync).toBe(0);
+  });
+
+  it("keeps a bound child owned through a plugin restart during the idle restart gap", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-recovery-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_child_input", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      send({ id: "seed-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      send({ id: "retry-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child", clientRequestId: "retry" }) });
+      await flush();
+      expect(messages).toContainEqual(expect.objectContaining({ id: "retry-child", error: expect.objectContaining({ message: expect.stringMatching(/active|queued/i) }) }));
+      expect(turnBoundaries()).toHaveLength(0);
+      expect(fake.calls.promptAsync).toBe(0);
+      expect(fake.calls.create).toBe(0);
+      await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "child" } });
+      expect(turnBoundaries()).toHaveLength(0);
+      fake.messages.set("child", [
+        { info: { id: "msg_child_input", role: "user" }, parts: [] },
+        { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "recovered child" }] },
+        { info: { id: "msg_child_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      ]);
+      const state = createV2EventState();
+      for (const event of translateV2Event(state, { id: "evt_child_done", type: "session.execution.succeeded", data: { sessionID: "child" } })) {
+        await ingestOpenCodeEvent(event);
+        await ingestOpenCodeEvent(event);
+      }
+      expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed" })]);
+      expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toContain("recovered child");
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("recovers a bound child's result from history when completion was missed during plugin restart", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-history-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      send({ id: "seed-child", method: "turn/start", params: turnParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      fake.messages.set("child", [
+        { info: { id: "msg_original", role: "user" }, parts: [] },
+        { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "history result" }] },
+        { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.execution.succeeded", id: "evt_done" },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      expect(turnBoundaries()).toEqual([expect.objectContaining({ status: "completed" })]);
+      expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toContain("history result");
+      expect(fake.calls.promptAsync).toBe(0);
+      expect(fake.calls.create).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a bound child open when a retained interruption reason is not a string", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-invalid-reason-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      fake.messages.set("child", [
+        { info: { id: "msg_original", role: "user" }, parts: [] },
+        { info: { id: "msg_done", role: "idle", outcome: "interrupted" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.execution.interrupted", id: "evt_done", data: { reason: ["user"] } },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      await syncLiveTurnParts("child");
+      expect(turnBoundaries()).toHaveLength(0);
+      expect(fake.calls.promptAsync).toBe(0);
+      expect(fake.calls.abort).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("keeps a bound child open when its terminal projection has a newer log entry", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-conflict-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      fake.messages.set("child", [
+        { info: { id: "msg_original", role: "user" }, parts: [] },
+        { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.execution.succeeded", id: "evt_done" },
+        { type: "session.inbox.delivered", data: { inboxID: "msg_newer" } },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      for (const event of translateV2Event(createV2EventState(), { id: "evt_done", type: "session.execution.succeeded", data: { sessionID: "child" } })) {
+        await ingestOpenCodeEvent(event);
+      }
+      expect(turnBoundaries()).toHaveLength(0);
+      expect(fake.calls.promptAsync).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not recover a bound child's result from a later request", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-newer-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      fake.messages.set("child", [
+        { info: { id: "msg_original", role: "user" }, parts: [] },
+        { info: { id: "msg_newer", role: "user" }, parts: [] },
+        { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "newer result" }] },
+        { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.inbox.delivered", data: { inboxID: "msg_newer" } },
+        { type: "session.execution.succeeded", id: "evt_done" },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      expect(turnBoundaries()).toHaveLength(0);
+      expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).not.toContain("newer result");
+      expect(fake.calls.promptAsync).toBe(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("does not treat a child's queued later request as confirmed resumption", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-active-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.execution.interrupted", data: { reason: "shutdown" } },
+        { type: "session.inbox.delivered", data: { inboxID: "msg_newer" } },
+      ] });
+      fake.client.sessionInbox = async () => [{ id: "msg_newer", type: "user", delivery: "queue" }];
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      fake.runningIds.delete("child");
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      await ingestOpenCodeEvent({ type: "session.recovery.attempt", properties: { sessionID: "child" } });
+      fake.runningIds.add("child");
+      await syncLiveTurnParts("child");
+      expect(threadDeltas().some(delta => delta.kind === "provider.warning" && /resum|reattach/i.test(String(delta.summary)))).toBe(false);
+      expect(turnBoundaries()).toHaveLength(0);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it("restores only unseen bound-child output after a plugin restart", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-bound-output-"));
+    try {
+      const fake = createFakeOpenCode();
+      fake.runningIds.add("child");
+      fake.sessions.set("child", { id: "child", directory: "/tmp/a" });
+      fake.messages.set("child", [{ info: { id: "msg_original", role: "user" }, parts: [] }]);
+      const boot = () => resetBridgeForTests({ dataDir, acquire: () => fake.client,
+        attach: async () => ({ url: fake.client.url, pid: 1, port: 9 }), write: message => messages.push(message) });
+      boot();
+      send({ id: "start-child", method: "thread/start", params: sessionParams({
+        threadId: "thr_child", input: [{ type: "text", text: "seed", mentions: [] }],
+        options: { ...fullOptions, providerOptions: { adoptSessionId: "child", bindOnly: true } },
+      }) });
+      await flush();
+      await ingestOpenCodeEvent({ type: "session.next.text.delta", properties: { sessionID: "child", textID: "answer:t0", delta: "already " } });
+      await ingestOpenCodeEvent({ type: "session.execution.interrupted", properties: { sessionID: "child", reason: "shutdown" } });
+      fake.runningIds.delete("child");
+      fake.messages.set("child", [
+        { info: { id: "msg_original", role: "user" }, parts: [] },
+        { info: { id: "answer", role: "assistant" }, parts: [{ type: "text", id: "answer:t0", text: "already recovered" }] },
+        { info: { id: "msg_done", role: "idle", outcome: "succeeded" }, parts: [] },
+      ]);
+      fake.client.sessionLog = async () => ({ retained: true, events: [
+        { type: "session.inbox.delivered", data: { inboxID: "msg_original" } },
+        { type: "session.execution.succeeded", id: "evt_done" },
+      ] });
+      boot();
+      messages.length = 0;
+      send({ id: "resume-child", method: "thread/resume", params: sessionParams({ threadId: "thr_child", providerThreadId: "child" }) });
+      await flush();
+      expect(threadDeltas().filter(delta => delta.kind === "item.textDelta").map(delta => delta.text)).toEqual(["recovered"]);
+      expect(turnBoundaries()).toHaveLength(1);
+    } finally {
+      resetBridgeForTests();
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
   it("bind-only does not close on the first completed assistant step", async () => {
     const fake = installFake();
     fake.runningIds.add("child");
@@ -4355,6 +7576,7 @@ describe("provider bridge", () => {
       }),
     });
     await flush();
+    await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "child" } });
     send({
       id: "followup",
       method: "turn/start",
@@ -4605,6 +7827,7 @@ describe("provider bridge", () => {
 
   it.each(["success", "failure"])("ignores stale compaction %s after stop", async (result) => {
     const fake = installFake();
+    fake.abortImpl = async () => false;
     let finish!: (value: boolean) => void;
     let fail!: (error: Error) => void;
     fake.client.summarize = () => new Promise<boolean>((resolve, reject) => {
@@ -4617,18 +7840,18 @@ describe("provider bridge", () => {
     await flush();
     send({ id: "stop", method: "thread/stop", params: { threadId: "thr_1", providerThreadId: "ses_1", intent: "interrupt" } });
     await flush();
-    fake.emitIdleAfterPrompt = false;
-    send({ id: "next", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "after" }] }) });
-    await flush();
     messages.length = 0;
     if (result === "success") finish(true);
     else fail(new Error("late failure"));
     await flush();
+    send({ id: "next", method: "turn/start", params: turnParams({ input: [{ type: "text", text: "after" }] }) });
+    await flush();
+    expect(messages).toContainEqual(expect.objectContaining({ id: "next", error: expect.objectContaining({ message: expect.stringMatching(/stop.*unconfirmed/i) }) }));
     expect(deltaKinds()).not.toContain("turn.boundary");
     expect(deltaKinds()).not.toContain("context.compacted");
     expect(deltaKinds()).not.toContain("provider.warning");
     await ingestOpenCodeEvent({ type: "session.idle", properties: { sessionID: "ses_1" } });
-    expect(deltaKinds()).toContain("turn.boundary");
+    expect(deltaKinds()).not.toContain("turn.boundary");
   });
 
   it("discards compaction-held steers on stop", async () => {

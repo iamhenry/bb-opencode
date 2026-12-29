@@ -18,11 +18,13 @@ import {
   turnStartParamsSchema,
   turnSteerParamsSchema,
 } from "@get-bb/plugin-sdk/provider-bridge";
-import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
-import { createSdkClient, isRejectedSessionRequest, type OpenCodeClient, type OpenCodeSession } from "./client.js";
+import type { PromptInput, ProviderErrorInfo } from "@get-bb/plugin-sdk/provider-bridge";
+import { createSdkClient, isMissingSession, isRejectedSessionRequest, OPENCODE_SETUP_MS, type OpenCodeClient, type OpenCodeSession } from "./client.js";
 import { debugLog, recentDebugLog, resetDebugLogForTests } from "./debug-log.js";
 import { OrderedEventPump } from "./event-pump.js";
+import { parseRecoveryTimeout, readRecoveryTimeout, RecoveryTimeout, writeRecoveryTimeout } from "./recovery-timeout.js";
 import { readCompleteHistory } from "./history-pages.js";
+import { classifyNativeSteerAdmission } from "./native-steer-admission.js";
 import {
   defaultOpenCodeRootTitle,
   firstVisibleUserText,
@@ -74,14 +76,16 @@ import {
   closeOpenedItems,
   closeText,
   createMapDeltaState,
-  formatUnknownTally,
   mapPartDelta,
   mapSessionNextEvent,
   openCommandItem,
+  outputWatermarks,
   resolveAgentTextChannel,
+  restoreOutputWatermarks,
   sealOpenTextChannel,
   tallyUnknown,
   type MapDeltaState,
+  type OutputWatermark,
   type ThreadDelta,
 } from "./map-delta.js";
 import {
@@ -104,8 +108,13 @@ import {
   unwrapQuestionAsk,
   type BbUserQuestionPayload,
 } from "./questions.js";
-import { attachOrSpawn, isAbortTimeout, stopManagedPluginActivation } from "./process.js";
-import { randomUUID } from "node:crypto";
+import { attachOrSpawn, isAbortTimeout } from "./process.js";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { writeAtomicJson } from "./recovery-storage.js";
+import { correlatedTerminal, deliveryIndex, hasLaterInput, nativeRecoveryExhausted, retryableTerminalError, terminalOutcome } from "./recovery-evidence.js";
+import { interruptionReason, type InterruptionReason } from "./v2-map.js";
 import { buildPrompt } from "./prompt-builder.js";
 import { formatSkillAppendix, type SkillConfigureRoot } from "./skill-appendix.js";
 import {
@@ -154,6 +163,8 @@ export interface BridgeDeps {
   attach(dataDir: string): Promise<{ url: string; pid: number; port: number }>;
   write(message: Record<string, unknown>): void;
   now?: () => number;
+  getRecoveryTimeoutSeconds?: () => number | null;
+  dataDir?: string;
 }
 
 interface ChildWork {
@@ -177,21 +188,87 @@ interface PendingPrompt {
   clientRequestId?: string;
 }
 
+type PendingResponse =
+  | { kind: "question-answer"; answers: string[][]; state: ResponseState }
+  | { kind: "permission"; reply: "once" | "always" | "reject"; state: ResponseState };
+
+type ResponseState = "queued" | "checking" | "sending" | "uncertain";
+
+interface PendingInteraction {
+  requestId: string;
+  sessionId: string;
+  threadId: string;
+  status: "pending" | "settled";
+  response?: PendingResponse;
+}
+
+interface PendingQuestion extends PendingInteraction {
+  payload: BbUserQuestionPayload;
+}
+
+interface SlashCommandState {
+  previousMessageId?: string;
+  emptyHistory: boolean;
+  accepted: boolean;
+  messageId?: string;
+}
+
 interface LiveTurn {
   threadId: string;
   sessionId: string;
+  clientRequestId?: string;
+  expectedBbTurnId?: string;
   promptIssued: boolean;
+  promptAccepted?: boolean;
+  /** The initial write began or may have begun before a bridge restart. */
+  initialDispatchStarted?: boolean;
+  initialPromptInFlight?: boolean;
+  /** This turn was newly created for this prompt, not an observed session. */
+  localOpening?: boolean;
+  compactDispatched?: boolean;
   mapState: MapDeltaState;
   textBuffers: Map<string, string>;
+  /** Text first observed in a V2 history snapshot before its live stream catches up. */
+  historyTextAhead?: Map<string, { snapshot: string; received: string }>;
+  historyTextCandidates?: Set<string>;
+  streamTextSeen?: Set<string>;
+  streamTextStarted?: Set<string>;
   parentBoundaryEmitted: boolean;
   liveChildIds: Set<string>;
+  /** Children created on this uninterrupted, accepted turn, not historical listings. */
+  stopEligibleChildIds: Set<string>;
   childWork: Map<string, ChildWork>;
   pendingPrompts: PendingPrompt[];
   compacting?: boolean;
   compactItemOpen?: boolean;
   handoffBlocked?: boolean;
   ambiguousPrompt?: PendingPrompt;
+  /** Native corrections are serialized until their admission is known. */
+  pendingNativeSteers?: PendingPrompt[];
+  uncertainNativeSteer?: PendingPrompt;
+  dispatchingNativeSteers?: boolean;
+  checkingNativeSteer?: boolean;
+  admittedNativeSteers?: Set<string>;
+  /** IDs of writes whose admission must be verified after a bridge restart. */
+  restartSteers?: Map<string, { clientRequestId?: string; admitted: boolean }>;
+  restoredSteers?: boolean;
+  restoredOutput?: OutputWatermark[];
+  restoringPlugin?: boolean;
+  restoredInteractionSafe?: boolean;
+  restoredPermissionUncertain?: boolean;
+  restoredQuestionUncertain?: boolean;
+  restoredOwnershipUncertain?: boolean;
+  responseWriteUncertain?: boolean;
+  restoredInteractions?: Set<string>;
+  restartAmbiguousWrite?: boolean;
+  restoredAmbiguousWrite?: boolean;
+  restoredChildrenUncertain?: boolean;
   dispatchingQueued?: boolean;
+  /** Includes opening and health checks, before the actual write starts. */
+  steerWrites?: number;
+  inputVersion?: number;
+  steerWritesInFlight?: number;
+  steerWaitingForOpening?: number;
   queuedIdleSeen?: boolean;
   retryWarned: Set<string>;
   userMessageIds: Set<string>;
@@ -201,6 +278,27 @@ interface LiveTurn {
   /** The first prompt of this BB turn; the turn's revert checkpoint. */
   turnUserMessageId?: string;
   settling?: boolean;
+  idleSeen?: boolean;
+  ambiguousInitialPrompt?: boolean;
+  slashCommand?: SlashCommandState;
+  recoverMissedIdle?: boolean;
+  /** The current execution needs evidence beyond an idle/status observation. */
+  recovering?: boolean;
+  recoveryAttempt?: boolean;
+  recoveryNotified?: boolean;
+  recoveryUncertain?: boolean;
+  /** Correlation of positively confirmed running work to this connection. */
+  stopRecoveryEvidence?: { epoch: number; inputId: string };
+  stopOwnershipUncertain?: boolean;
+  recoveryWarned?: boolean;
+  recoveryTimer?: ReturnType<typeof setTimeout>;
+  stopEvidenceRevision?: number;
+  terminalEventId?: string;
+  unknownInterruption?: boolean;
+  interruptionReason?: InterruptionReason;
+  recoveryPermissionsKnown?: boolean;
+  recoveryQuestionsKnown?: boolean;
+  recoverySince?: number;
   stopping?: boolean;
   steerRestart?: SteerRestart;
   startGuard?: string;
@@ -211,17 +309,161 @@ interface BoundSession {
   sessionId: string;
   cwd: string;
   bindOnly?: boolean;
+  bindSeedPending?: boolean;
   /** Task child prompt BB shows as the spawn bubble; hydrate must not echo it. */
   seededPrompt?: string;
   permissionMode?: string;
   instructions?: string;
   disallowedTools: string[];
   lastSnapshot?: unknown;
+  /** BB 0.52 does not label retry dispatches at the bridge boundary. */
+  retryGuard?: { inputId: string; markerId: string };
+  retryGuardUnknown?: boolean;
+  recoveryRecordInvalid?: boolean;
+  /** Reattachment cannot identify whether the next input is an automatic retry. */
+  verifyReattachedInput?: boolean;
+  /** Serialize verification and opening so two requests cannot claim one guard. */
+  verifyingTurnStart?: boolean;
+  cancelVerifyingStart?: boolean;
 }
 
 const sessions = new Map<string, BoundSession>();
 const sessionToThread = new Map<string, string>();
 const liveTurns = new Map<string, LiveTurn>();
+/** BB does not include its turn ID in turn/start. Remember IDs observed on
+ * steer so a late correction cannot be applied to a different local turn. */
+const retiredBbTurnIds = new Map<string, Set<string>>();
+const expiredRecoverySessions = new Set<string>();
+const expiredRecoveryRecords = new Map<string, RecoveryRecord>();
+const expiredTerminalEvents = new Map<string, Set<string>>();
+/** An unconfirmed Stop owns its original prompt, not any later session work. */
+interface UnconfirmedStop { threadId: string; inputId?: string; ambiguousWrite: boolean; initialPromptInFlight?: boolean; checking?: boolean }
+const unconfirmedStops = new Map<string, UnconfirmedStop>();
+
+interface RecoveryRecord {
+  version: 1;
+  threadId: string;
+  sessionId: string;
+  state: "active" | "stopped" | "expired" | "verified";
+  clientRequestId?: string;
+  inputId?: string;
+  expectedBbTurnId?: string;
+  steers?: Array<{ inputId: string; clientRequestId?: string; admitted: boolean }>;
+  since?: number;
+  ambiguousWrite?: boolean;
+  observed?: boolean;
+  accepted?: boolean;
+  hasChildren?: boolean;
+  retiredTerminals?: string[];
+  output?: OutputWatermark[];
+  interactions?: string[];
+  interruption?: { unknown: boolean; eventId?: string; reason?: InterruptionReason };
+}
+
+function restoreLiveOutput(live: LiveTurn, messages: readonly HydrateMessage[]): boolean {
+  if (!live.restoredOutput?.length) return true;
+  if (!restoreOutputWatermarks(live.mapState, live.restoredOutput, messages)) return false;
+  live.restoredOutput = undefined;
+  return true;
+}
+
+function recoveryRecordPath(threadId: string): string {
+  return join(dataDir, "turn-recovery", `${createHash("sha256").update(threadId).digest("hex")}.json`);
+}
+
+function writeRecoveryRecord(record: RecoveryRecord): boolean {
+  if (!recoveryStorageEnabled) return true;
+  return Boolean(dataDir) && writeAtomicJson(recoveryRecordPath(record.threadId), record);
+}
+
+function persistLiveRecovery(live: LiveTurn): boolean {
+  // Async writes can settle after Stop, expiry, or replacement of this turn.
+  if (liveTurns.get(live.threadId) !== live || live.stopping || live.parentBoundaryEmitted ||
+      unconfirmedStops.has(live.sessionId) || expiredRecoverySessions.has(live.sessionId)) return false;
+  const steers = [...(live.restartSteers ?? new Map())].map(([inputId, value]) => ({ inputId, ...value }));
+  const output = live.restoredOutput?.length ? live.restoredOutput : outputWatermarks(live.mapState);
+  const interactions = [...pendingQuestion, ...pendingPermission]
+    .filter(([, pending]) => pending.threadId === live.threadId && pending.status === "pending")
+    .map(([id]) => id);
+  for (const id of live.restoredInteractions ?? []) if (!interactions.includes(id)) interactions.push(id);
+  return writeRecoveryRecord({
+    version: 1, threadId: live.threadId, sessionId: live.sessionId, state: "active",
+    ...(live.clientRequestId ? { clientRequestId: live.clientRequestId } : {}),
+    ...(live.bindOnly && !live.promptIssued ? { observed: true } : {}),
+    ...(live.promptAccepted ? { accepted: true } : {}),
+    ...(live.liveChildIds.size || live.restoredChildrenUncertain ? { hasChildren: true } : {}),
+    ...(live.turnUserMessageId ? { inputId: live.turnUserMessageId } : {}),
+    ...(live.expectedBbTurnId ? { expectedBbTurnId: live.expectedBbTurnId } : {}),
+    ...(steers.length ? { steers } : {}),
+    ...(live.restartAmbiguousWrite || live.responseWriteUncertain ? { ambiguousWrite: true } : {}),
+    ...(live.recoverySince !== undefined ? { since: live.recoverySince } : {}),
+    ...(expiredTerminalEvents.get(live.sessionId)?.size ? { retiredTerminals: [...expiredTerminalEvents.get(live.sessionId)!] } : {}),
+    ...(live.unknownInterruption || live.interruptionReason ? { interruption: {
+      unknown: Boolean(live.unknownInterruption), ...(live.terminalEventId ? { eventId: live.terminalEventId } : {}),
+      ...(live.interruptionReason ? { reason: live.interruptionReason } : {}),
+    } } : {}),
+    ...(output.length ? { output } : {}),
+    ...(interactions.length ? { interactions } : {}),
+  });
+}
+
+function retireRecoveryRecord(threadId: string): void {
+  if (!recoveryStorageEnabled || !dataDir) return;
+  try { unlinkSync(recoveryRecordPath(threadId)); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") debugLog("turn-recovery record=retire-failed");
+  }
+}
+
+/** A stale active snapshot must never undo a Stop or expiry. */
+function persistTerminalRecovery(record: RecoveryRecord): void {
+  if (writeRecoveryRecord(record)) return;
+  // If an atomic replacement fails, invalidate the old snapshot when possible;
+  // invalid records deliberately fail closed during reattachment.
+  try { writeFileSync(recoveryRecordPath(record.threadId), "", { flag: "w" }); }
+  catch { debugLog("turn-recovery record=terminal-persist-failed"); }
+}
+
+function restoreRecoveryRecord(session: BoundSession): RecoveryRecord | undefined {
+  if (!recoveryStorageEnabled || !dataDir) return undefined;
+  try {
+    const raw = JSON.parse(readFileSync(recoveryRecordPath(session.threadId), "utf8")) as Record<string, unknown>;
+    const optionalString = (value: unknown) => value === undefined || (typeof value === "string" && value.length > 0);
+    const validSteers = raw.steers === undefined || (Array.isArray(raw.steers) && raw.steers.every((value: unknown) => {
+      if (!value || typeof value !== "object") return false;
+      const steer = value as Record<string, unknown>;
+      return typeof steer.inputId === "string" && steer.inputId.startsWith("msg_") && optionalString(steer.clientRequestId) && typeof steer.admitted === "boolean";
+    }));
+    const validOutput = raw.output === undefined || (Array.isArray(raw.output) && raw.output.every((value: unknown) => {
+      if (!value || typeof value !== "object") return false;
+      const output = value as Record<string, unknown>;
+      return typeof output.partId === "string" && typeof output.channel === "string" && /^assistant:\d+$/.test(output.channel) &&
+        Number.isSafeInteger(output.length) && Number(output.length) >= 0 && typeof output.closed === "boolean";
+    }));
+    const validInteractions = raw.interactions === undefined || (Array.isArray(raw.interactions) && raw.interactions.every((value: unknown) =>
+      typeof value === "string" && (value.startsWith("oc-q-") || value.startsWith("oc-perm-"))));
+    const validRetiredTerminals = raw.retiredTerminals === undefined || (Array.isArray(raw.retiredTerminals) &&
+      raw.retiredTerminals.every((value: unknown) => typeof value === "string" && value.startsWith("evt_")));
+    const interruption = raw.interruption as Record<string, unknown> | undefined;
+    const validInterruption = interruption === undefined || (interruption && typeof interruption === "object" &&
+      (interruption.unknown === true || (interruption.unknown === false && interruptionReason(interruption.reason))) &&
+      (interruption.eventId === undefined || (typeof interruption.eventId === "string" && interruption.eventId.startsWith("evt_"))));
+    if (raw.version !== 1 || raw.threadId !== session.threadId || raw.sessionId !== session.sessionId ||
+        typeof raw.state !== "string" || !["active", "stopped", "expired", "verified"].includes(raw.state) || !optionalString(raw.clientRequestId) ||
+        !optionalString(raw.expectedBbTurnId) || !optionalString(raw.inputId) ||
+        (raw.inputId !== undefined && !(raw.inputId as string).startsWith("msg_")) || !validSteers || !validOutput || !validInteractions || !validInterruption || !validRetiredTerminals ||
+        (raw.since !== undefined && (typeof raw.since !== "number" || !Number.isFinite(raw.since) || raw.since < 0)) ||
+        (raw.ambiguousWrite !== undefined && typeof raw.ambiguousWrite !== "boolean") ||
+        (raw.observed !== undefined && raw.observed !== true) || (raw.accepted !== undefined && raw.accepted !== true) ||
+        (raw.hasChildren !== undefined && raw.hasChildren !== true)) throw new Error("invalid recovery record");
+    return raw as unknown as RecoveryRecord;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      session.recoveryRecordInvalid = true;
+      session.retryGuardUnknown = true;
+    }
+    return undefined;
+  }
+}
 
 /** A background Task child whose delegation row is still open in BB. */
 interface BackgroundChild {
@@ -237,9 +479,26 @@ interface BackgroundChild {
  * be long after the parent turn dropped its LiveTurn.
  */
 const backgroundChildren = new Map<string, BackgroundChild>();
+const pendingChildTerminals = new Map<string, unknown>();
+// Idle and uncorrelated errors during recovery are not child outcomes.
+const recoveringChildren = new Set<string>();
 
-function dropLiveTurn(threadId: string): void {
+function dropLiveTurn(threadId: string, retire = true): void {
   const live = liveTurns.get(threadId);
+  if (live && retire && !unconfirmedStops.has(live.sessionId) && !expiredRecoverySessions.has(live.sessionId)) {
+    const retired = expiredTerminalEvents.get(live.sessionId);
+    if (!retired?.size || !writeRecoveryRecord({ version: 1, threadId, sessionId: live.sessionId, state: "verified", retiredTerminals: [...retired] })) {
+      if (!retired?.size) retireRecoveryRecord(threadId);
+    }
+  }
+  if (live?.expectedBbTurnId) {
+    const retired = retiredBbTurnIds.get(threadId) ?? new Set<string>();
+    retired.add(live.expectedBbTurnId);
+    if (retired.size > 200) retired.delete(retired.values().next().value!);
+    retiredBbTurnIds.set(threadId, retired);
+  }
+  if (live?.recoveryTimer) clearTimeout(live.recoveryTimer);
+  if (live) recoveryTimeout.recovered(live);
   if (live?.startGuard) releaseStartGuard(live.startGuard);
   Map.prototype.delete.call(liveTurns, threadId);
 }
@@ -256,24 +515,14 @@ function parkStartGuardOnLive(threadId: string, token: string): void {
 let configuredSkillRoots: SkillConfigureRoot[] = [];
 const openingTurns = new Map<string, Promise<void>>();
 const forkHydrations = new Map<string, Promise<void>>();
-const pendingPermission = new Map<
-  string,
-  { requestId: string; sessionId: string; threadId: string }
->();
-const pendingQuestion = new Map<
-  string,
-  {
-    requestId: string;
-    sessionId: string;
-    threadId: string;
-    payload: BbUserQuestionPayload;
-    status: "pending" | "answering" | "settled";
-  }
->();
+const pendingPermission = new Map<string, PendingInteraction>();
+const pendingQuestion = new Map<string, PendingQuestion>();
 
 let dataDir = "";
+let recoveryStorageEnabled = true;
 let client: OpenCodeClient | undefined;
 const subscriptions = new Map<string, { unsubscribe(): void }>();
+const recoveryStreamGates = new Map<string, { active: OpenCodeClient; events: Array<{ type: string; properties?: unknown }> }>();
 let createCount = 0;
 let unknownLogLines: string[] = [];
 let titleTimer: ReturnType<typeof setInterval> | undefined;
@@ -292,7 +541,23 @@ const compactInFlight = new Set<string>();
 const modelContextWindows = new Map<string, number>();
 const lastPromptedModels = new Map<string, string>();
 let lastPromptedModel: string | undefined;
-let reconnecting = false;
+let reconnectTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectPromise: Promise<void> | undefined;
+const INITIAL_RETRY_MS = 250;
+const MAX_RETRY_MS = 10_000;
+const STABLE_STREAM_MS = 10_000;
+const OUTAGE_NOTICE_MS = 15_000;
+const IDLE_RETRY_LIMIT = 8;
+let reconnectAttempts = 0;
+let outageNoticeDue = false;
+let reconnectDelay = INITIAL_RETRY_MS;
+let stableStreamTimer: ReturnType<typeof setTimeout> | undefined;
+/** Whether the current reconnected stream passed its stability window. */
+let streamStable = false;
+let outageTimer: ReturnType<typeof setTimeout> | undefined;
+let reconnectNeeded = false;
+let connectionEpoch = 0;
+let ensurePromise: Promise<OpenCodeClient> | undefined;
 let subscriptionGeneration = 0;
 let deps: BridgeDeps = {
   acquire: createSdkClient,
@@ -302,45 +567,71 @@ let deps: BridgeDeps = {
   },
 };
 
+const recoveryTimeout = new RecoveryTimeout<LiveTurn>(
+  () => deps.getRecoveryTimeoutSeconds ? deps.getRecoveryTimeoutSeconds() : readRecoveryTimeout(dataDir),
+  () => deps.now?.() ?? Date.now(),
+  (live) => {
+    if (liveTurns.get(live.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
+    const expired: RecoveryRecord = { version: 1, threadId: live.threadId, sessionId: live.sessionId,
+      state: "expired", ...(live.turnUserMessageId ? { inputId: live.turnUserMessageId } : {}),
+      ...(live.clientRequestId ? { clientRequestId: live.clientRequestId } : {}),
+      ...(live.expectedBbTurnId ? { expectedBbTurnId: live.expectedBbTurnId } : {}),
+      ...(live.recoverySince !== undefined ? { since: live.recoverySince } : {}),
+      ...(expiredTerminalEvents.get(live.sessionId)?.size ? { retiredTerminals: [...expiredTerminalEvents.get(live.sessionId)!] } : {}),
+      ...(!live.promptAccepted || live.handoffBlocked || live.ambiguousInitialPrompt || live.restoredAmbiguousWrite || live.restoredChildrenUncertain ||
+        live.unknownInterruption || live.restoredOutput?.length || live.restoredPermissionUncertain || live.restoredQuestionUncertain ||
+        live.restartAmbiguousWrite || live.responseWriteUncertain || live.steerWritesInFlight || live.uncertainNativeSteer ||
+        live.restartSteers?.size || live.pendingNativeSteers?.length || live.liveChildIds.size ||
+        [...pendingQuestion.values(), ...pendingPermission.values()].some(p => p.threadId === live.threadId && (p.status === "pending" || p.response))
+        ? { ambiguousWrite: true } : {}) };
+    persistTerminalRecovery(expired);
+    expiredRecoveryRecords.set(live.sessionId, expired);
+    expiredRecoverySessions.add(live.sessionId);
+    for (const childId of live.liveChildIds) {
+      expiredRecoverySessions.add(childId);
+      recoveringChildren.delete(childId);
+      pendingChildTerminals.delete(childId);
+    }
+    for (const [childId, child] of backgroundChildren) {
+      if (child.parentSessionId === live.sessionId) {
+        expiredRecoverySessions.add(childId);
+        backgroundChildren.delete(childId);
+        recoveringChildren.delete(childId);
+        pendingChildTerminals.delete(childId);
+      }
+    }
+    for (const [id, pending] of [...pendingQuestion, ...pendingPermission]) {
+      if (pending.threadId === live.threadId) {
+        pending.status = "settled";
+        delete pending.response;
+        pendingQuestion.delete(id);
+        pendingPermission.delete(id);
+      }
+    }
+    debugLog(`recovery timeout thread=${live.threadId} ses=${live.sessionId}`);
+    emitDeltas(live.threadId, [{
+      kind: "provider.warning",
+      category: "general",
+      summary: "OpenCode recovery timed out",
+      details: "OpenCode may still be running. Check its state before sending another message or choosing Retry or Continue.",
+      vouchedTurn: true,
+    }]);
+    closeLiveTurn(live.threadId, "interrupted");
+  },
+);
+
 export function getCreateCount(): number {
   return createCount;
 }
 
-export function resetBridgeForTests(next?: Partial<BridgeDeps>): void {
-  dropSubscriptions();
-  sessions.clear();
-  sessionToThread.clear();
-  for (const id of [...liveTurns.keys()]) dropLiveTurn(id);
-  openingTurns.clear();
-  pendingPermission.clear();
-  pendingQuestion.clear();
-  configuredSkillRoots = [];
-  lastTitles.clear();
-  userPinnedTitles.clear();
-  titleWatchEpoch += 1;
-  lastRevertCursors.clear();
-  lastTodos.clear();
-  compactIssued.clear();
-  compactInFlight.clear();
-  pollInFlight.clear();
-  emptyAskStreak.clear();
-  lastHistoryMetricAt.clear();
-  lastHistoryRssMb.clear();
-
-  lastPermissionCount.clear();
+export function resetBridgeForTests(next?: Partial<BridgeDeps>, fixtureDir = "/tmp/bb-oc-bridge-test"): void {
+  disposeBridgeRuntime();
   resetDebugLogForTests();
-  modelContextWindows.clear();
-  lastPromptedModels.clear();
-  lastPromptedModel = undefined;
-  reconnecting = false;
-  if (titleTimer) {
-    clearInterval(titleTimer);
-    titleTimer = undefined;
-  }
-  client = undefined;
   createCount = 0;
   unknownLogLines = [];
-  dataDir = "/tmp/bb-oc-bridge-test";
+  // Fixture paths isolate permission and checkpoint files without enabling recovery persistence.
+  dataDir = next?.dataDir ?? fixtureDir;
+  recoveryStorageEnabled = Boolean(next?.dataDir);
   clearLivePermissionModes(dataDir);
   deps = {
     acquire: next?.acquire ?? createSdkClient,
@@ -351,6 +642,7 @@ export function resetBridgeForTests(next?: Partial<BridgeDeps>): void {
         process.stdout.write(`${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`);
       }),
     now: next?.now,
+    getRecoveryTimeoutSeconds: next?.getRecoveryTimeoutSeconds ?? (() => null),
   };
 }
 
@@ -427,9 +719,7 @@ function emitDeltas(threadId: string, input: ThreadDelta[]): void {
       continue;
     }
     debugLog(
-      `emit ${delta.kind} key=${JSON.stringify(delta.key)} text=${JSON.stringify(
-        String(delta.text ?? "").slice(0, 24),
-      )}`,
+      `emit ${delta.kind} text_length=${String(delta.text ?? "").length}`,
     );
   }
   notify(THREAD_DELTA_NOTIFICATION_METHOD, { threadId, deltas });
@@ -457,6 +747,7 @@ const PERSISTENT_STALL_GUIDANCE =
  * version-window failures never retry.
  */
 const RECOVERY_ELIGIBLE_SHAPES = [
+  /^OpenCode service did not answer health \(health timed out after \d+ms\)$/,
   /^OpenCode serve did not answer health \(timed out\)$/,
   /^OpenCode serve on :\d+ did not answer in time\. Not spawning another\.$/,
   /^Timed out waiting for the other worker to publish the OpenCode lock$/,
@@ -493,11 +784,16 @@ function persistentStallMessage(stage: StartupStage, elapsedMs: number): string 
 /** Carries the operation boundary that actually failed, never inferred from messages. */
 type StagedError = Error & { startupStage?: StartupStage };
 
-async function attemptAttach(dataDir: string): Promise<void> {
+function requireCurrentConnection(epoch: number): void {
+  if (epoch !== connectionEpoch) throw new Error("OpenCode connection attempt was superseded");
+}
+
+async function attemptAttach(dataDir: string, epoch: number): Promise<void> {
   // The candidate stays local until attach, health, and version validation
   // all succeed; global `client` is never an unvalidated intermediate state.
   let candidate: OpenCodeClient;
   try {
+    requireCurrentConnection(epoch);
     const attached = await deps.attach(dataDir);
     candidate = deps.acquire(attached.url);
   } catch (error) {
@@ -507,6 +803,7 @@ async function attemptAttach(dataDir: string): Promise<void> {
   }
   try {
     const health = await candidate.health();
+    if (!health.healthy) throw new Error("OpenCode service is not ready");
     if (!isVersionInWindow(health.version)) {
       throw new Error(versionSkewMessage(health.version));
     }
@@ -515,10 +812,27 @@ async function attemptAttach(dataDir: string): Promise<void> {
       startupStage: "health" as const,
     });
   }
+  requireCurrentConnection(epoch);
   client = candidate;
 }
 
-async function ensureClient(): Promise<OpenCodeClient> {
+function ensureClient(): Promise<OpenCodeClient> {
+  if (ensurePromise) return ensurePromise;
+  if (reconnectPromise) {
+    return reconnectPromise.then(() => {
+      if (client && !reconnectNeeded) return client;
+      return ensureClient();
+    });
+  }
+  const pending = ensureClientOnce(connectionEpoch);
+  ensurePromise = pending;
+  void pending.finally(() => {
+    if (ensurePromise === pending) ensurePromise = undefined;
+  }).catch(() => undefined);
+  return pending;
+}
+
+async function ensureClientOnce(epoch: number): Promise<OpenCodeClient> {
   const startedAt = deps.now?.() ?? Date.now();
   const elapsed = () => (deps.now?.() ?? Date.now()) - startedAt;
 
@@ -531,30 +845,31 @@ async function ensureClient(): Promise<OpenCodeClient> {
     // different port (lock file updated); a cached client pointing at the
     // old URL never heals on its own. The probe is itself the first attempt.
     try {
-      await client.health();
+      const health = await client.health();
+      if (!health.healthy) throw new Error("OpenCode service is not ready");
+      requireCurrentConnection(epoch);
       return client;
     } catch (error) {
+      if (epoch !== connectionEpoch) throw error;
       firstError = Object.assign(error as StagedError, {
         startupStage: "health" as const,
       });
       dropSubscriptions();
       client = undefined;
+      if (sessions.size && (isRecoveryEligibleStall(error) || liveTurns.size)) scheduleReconnect();
     }
   }
   if (!firstError) {
     if (!dataDir) throw new Error("bridge dataDir is not set");
     try {
-      await attemptAttach(dataDir);
+      await attemptAttach(dataDir, epoch);
     } catch (error) {
       firstError = error as StagedError;
-      client = undefined;
+      if (epoch === connectionEpoch) client = undefined;
     }
   }
   if (!firstError) {
-    void resubscribeBoundDirectories(client!).catch((error) => {
-      unknownLogLines.push(`subscribe-error ${String(error)}`);
-      debugLog(`sse subscribe failed ${String(error)}`);
-    });
+    subscribeInBackground(client!);
     return client!;
   }
   // A warm cached non-timeout failure surfaces immediately for this startup
@@ -566,7 +881,7 @@ async function ensureClient(): Promise<OpenCodeClient> {
   const stage = firstError.startupStage ?? "attach";
   logRecoveryDecision(stage, elapsed(), "recover", "none");
   try {
-    await attemptAttach(dataDir);
+    await attemptAttach(dataDir, epoch);
     logRecoveryDecision(stage, elapsed(), "recovered", "none");
   } catch (retryError) {
     if (!isRecoveryEligibleStall(retryError)) {
@@ -577,10 +892,7 @@ async function ensureClient(): Promise<OpenCodeClient> {
     logRecoveryDecision(retryStage, elapsed(), "fail-closed", "inspect-status-and-reload-when-safe");
     throw new Error(persistentStallMessage(retryStage, elapsed()));
   }
-  void resubscribeBoundDirectories(client!).catch((error) => {
-    unknownLogLines.push(`subscribe-error ${String(error)}`);
-    debugLog(`sse subscribe failed ${String(error)}`);
-  });
+  subscribeInBackground(client!);
   return client!;
 }
 
@@ -723,8 +1035,28 @@ async function readSessionMessages(
   return messages;
 }
 
+/** Read the recent tail in bounded pages until the exact owned input is visible. */
+async function readRecoveryHistory(active: OpenCodeClient, sessionId: string, purpose: string, inputId?: string): Promise<HydrateMessage[]> {
+  let messages = await readSessionMessages(active, sessionId, purpose, RECONCILE_HISTORY_LIMIT);
+  if (!inputId) return messages;
+  const seen = new Set<string>();
+  const seenIds = new Set(messages.flatMap(message => typeof message.info.id === "string" ? [message.info.id] : []));
+  while (!messages.some(message => message.info.role === "user" && message.info.id === inputId) && messages.length >= RECONCILE_HISTORY_LIMIT) {
+    const before = messages[0]?.info.id;
+    if (typeof before !== "string" || !before || seen.has(before)) break;
+    seen.add(before);
+    const page = await active.sessionMessages(sessionId, RECONCILE_HISTORY_LIMIT, before) as HydrateMessage[];
+    if (!page.length || page.some(message => typeof message.info.id === "string" && seenIds.has(message.info.id))) break;
+    for (const message of page) if (typeof message.info.id === "string") seenIds.add(message.info.id);
+    messages = [...page, ...messages];
+    if (page.length < RECONCILE_HISTORY_LIMIT) break;
+  }
+  return messages;
+}
+
 function dropSubscriptions(): void {
   subscriptionGeneration += 1;
+  recoveryStreamGates.clear();
   for (const sub of subscriptions.values()) {
     try {
       sub.unsubscribe();
@@ -736,6 +1068,8 @@ function dropSubscriptions(): void {
 }
 
 function failIssuedTurn(threadId: string, message: string): void {
+  const sessionId = sessions.get(threadId)?.sessionId;
+  if (sessionId && expiredRecoverySessions.has(sessionId)) return;
   const live = liveTurns.get(threadId);
   if (live) {
     emptyAskStreak.delete(live.sessionId);
@@ -750,17 +1084,13 @@ function failIssuedTurn(threadId: string, message: string): void {
     dropLiveTurn(threadId);
   }
   emitDeltas(threadId, [
+    finalProviderError(message),
     {
       kind: "turn.boundary",
       status: "failed",
       error: { message },
     },
   ]);
-}
-
-function failLiveTurns(message: string): void {
-  const ids = [...liveTurns.keys()];
-  for (const threadId of ids) failIssuedTurn(threadId, message);
 }
 
 function emitRetryWarning(args: {
@@ -843,6 +1173,8 @@ function closeBackgroundChild(
   const registered = backgroundChildren.get(childId);
   if (!registered) return;
   backgroundChildren.delete(childId);
+  recoveringChildren.delete(childId);
+  pendingChildTerminals.delete(childId);
   const key = { providerItemId: registered.parentItemId };
   emitDeltas(registered.threadId, [
     {
@@ -900,10 +1232,282 @@ function liveTurnCheckpoint(live: LiveTurn): { providerCheckpointId?: string } {
     : {};
 }
 
+const NONRETRYABLE_ERROR: ProviderErrorInfo = {
+  category: "unknown", httpStatusCode: null, providerCode: null,
+};
+
+type RetryGuard = NonNullable<BoundSession["retryGuard"]>;
+
+function retryGuardPath(threadId: string): string {
+  return join(dataDir, "retry-guards", `${createHash("sha256").update(threadId).digest("hex")}.json`);
+}
+
+function persistRetryGuard(session: BoundSession, guard: RetryGuard): boolean {
+  if (!dataDir) return false;
+  if (!writeAtomicJson(retryGuardPath(session.threadId), { sessionId: session.sessionId, ...guard })) return false;
+  session.retryGuard = guard;
+  return true;
+}
+
+function restoreRetryGuard(session: BoundSession): void {
+  try {
+    const record = JSON.parse(readFileSync(retryGuardPath(session.threadId), "utf8")) as Record<string, unknown>;
+    if (record.sessionId === session.sessionId && typeof record.inputId === "string" && typeof record.markerId === "string" && record.markerId.startsWith("msg_")) {
+      session.retryGuard = { inputId: record.inputId, markerId: record.markerId };
+    } else {
+      session.retryGuardUnknown = true;
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") session.retryGuardUnknown = true;
+  }
+}
+
+/** Delete only the guard still owned by this session. A failed unlink keeps it. */
+function retireRetryGuard(session: BoundSession, guard: RetryGuard): boolean {
+  if (session.retryGuard !== guard) return false;
+  try {
+    unlinkSync(retryGuardPath(session.threadId));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      debugLog("retry-guard record=retire-failed");
+      return false;
+    }
+  }
+  delete session.retryGuard;
+  return true;
+}
+
+/** Retire only the exact old guard, after the successor's ownership is durable. */
+function retireRetryGuardForLive(live: LiveTurn, terminalConfirmed: boolean): void {
+  const session = sessions.get(live.threadId);
+  const guard = session?.retryGuard;
+  if (!session || session.sessionId !== live.sessionId || !guard || !live.promptAccepted ||
+      !live.turnUserMessageId || live.turnUserMessageId === guard.inputId || live.stopping ||
+      !live.pollUserMessageId || live.pollUserMessageId !== live.turnUserMessageId || live.inputVersion ||
+      live.restartSteers?.size || live.pendingPrompts.length || live.pendingNativeSteers?.length || live.liveChildIds.size ||
+      live.handoffBlocked || live.ambiguousInitialPrompt || live.restoredAmbiguousWrite || live.restartAmbiguousWrite ||
+      live.responseWriteUncertain || live.steerWritesInFlight || live.uncertainNativeSteer ||
+      liveTurns.get(live.threadId) !== live || unconfirmedStops.has(live.sessionId) || expiredRecoverySessions.has(live.sessionId) ||
+      !terminalConfirmed || !persistLiveRecovery(live)) return;
+  retireRetryGuard(session, guard);
+}
+
+/** BB uses the last provider error in a request, even when it is stale. */
+function finalProviderError(message: string, errorInfo: ProviderErrorInfo = NONRETRYABLE_ERROR): ThreadDelta {
+  return { kind: "provider.error", message, errorInfo };
+}
+
+/** Fail closed if activity, queued inputs, or interactions cannot be checked. */
+async function sessionIsQuiescent(active: OpenCodeClient, session: BoundSession, stillCurrent: () => boolean): Promise<boolean> {
+  if (!active.sessionInbox) return false;
+  const inbox = await active.sessionInbox(session.sessionId);
+  if (!Array.isArray(inbox) || inbox.length || !stillCurrent()) return false;
+  const permissions = outstandingRequestIds(await active.listPendingPermissions(session.sessionId, session.cwd), session.sessionId);
+  const questions = outstandingRequestIds(await active.listPendingQuestions(session.sessionId, session.cwd), session.sessionId);
+  if (!permissions || permissions.size || !questions || questions.size || !stillCurrent()) return false;
+  return !await active.sessionIsRunning(session.sessionId, session.cwd) && stillCurrent();
+}
+
+function connectionIsCurrent(active: OpenCodeClient, epoch: number): boolean {
+  return client === active && connectionEpoch === epoch && !reconnectNeeded;
+}
+
+type RetryLog = Awaited<ReturnType<NonNullable<OpenCodeClient["sessionLog"]>>>;
+
+/** The same retained failure must still be the last work owned by this input. */
+function retryLogOwnsFailure(log: RetryLog | undefined, guard: RetryGuard, expected?: ProviderErrorInfo): boolean {
+  if (!log?.retained) return false;
+  const delivered = deliveryIndex(log, guard.inputId);
+  const terminal = log.events.findIndex(event => event.id === guard.markerId.replace(/^msg_/, "evt_") && event.type === "session.execution.failed");
+  if (delivered < 0 || terminal <= delivered || terminal !== log.events.length - 1) return false;
+  if (log.events.slice(delivered + 1, terminal).some(event => event.type === "session.inbox.delivered")) return false;
+  if (!expected) return true;
+  const sameFailure = retryableTerminalError(log.events[terminal]?.data?.error);
+  if (!sameFailure || sameFailure.httpStatusCode !== expected.httpStatusCode) return false;
+  return !log.events.slice(delivered + 1, terminal).some(event =>
+    event.type === "session.execution.interrupted" ||
+    (event.type.startsWith("session.inbox.") && event.data?.inboxID !== guard.inputId) ||
+    (event.type === "session.step.failed" && !retryableTerminalError(event.data?.error)) ||
+    (event.type === "session.retry.scheduled" && !retryableTerminalError(event.data?.error)) ||
+    event.type === "session.compaction.failed" ||
+    (event.type === "session.synthetic" && (event.data?.metadata as { notice?: unknown } | undefined)?.notice === "restart"),
+  );
+}
+
+async function retryOwnershipStillSafe(active: OpenCodeClient, session: BoundSession): Promise<boolean> {
+  const guard = session.retryGuard;
+  if (!guard || !active.sessionLog || !active.sessionInbox) return false;
+  try {
+    const epoch = connectionEpoch;
+    const stillCurrent = () => connectionIsCurrent(active, epoch) &&
+      sessions.get(session.threadId) === session && !liveTurns.has(session.threadId) && session.retryGuard === guard && !session.cancelVerifyingStart;
+    const log = await active.sessionLog(session.sessionId);
+    if (!stillCurrent() || !retryLogOwnsFailure(log, guard) || !await sessionIsQuiescent(active, session, stillCurrent)) return false;
+    // Work can be delivered and finish while inbox, interactions and status
+    // are being checked. The original terminal must still be the log tail.
+    const latest = await active.sessionLog?.(session.sessionId);
+    return stillCurrent() && retryLogOwnsFailure(latest, guard);
+  } catch {
+    return false;
+  }
+}
+
+async function reattachedInputStillSafe(active: OpenCodeClient, session: BoundSession): Promise<boolean> {
+  if (!active.sessionInbox) return false;
+  const epoch = connectionEpoch;
+  const stillCurrent = () => connectionIsCurrent(active, epoch) &&
+    sessions.get(session.threadId) === session && !liveTurns.has(session.threadId) && !session.cancelVerifyingStart;
+  try {
+    return await sessionIsQuiescent(active, session, stillCurrent);
+  } catch {
+    return false;
+  }
+}
+
+/** Caller serializes this check with other turn starts and fresh steers. */
+async function verifyInputOwnership(session: BoundSession): Promise<string | undefined> {
+  if (session.retryGuardUnknown) return "Cannot verify OpenCode retry ownership. Check the session before retrying or continuing.";
+  if (!session.retryGuard && !session.verifyReattachedInput) return undefined;
+  const guard = session.retryGuard;
+  try {
+    const active = await ensureClient();
+    const safe = guard
+      ? await retryOwnershipStillSafe(active, session)
+      : await reattachedInputStillSafe(active, session);
+    if (!safe || !inputOwnershipStillCurrent(session, guard)) {
+      return "OpenCode may have active or pending work. Check the session before retrying or continuing.";
+    }
+    return undefined;
+  } catch {
+    return "Cannot verify OpenCode retry ownership. Check the session before retrying or continuing.";
+  }
+}
+
+/** Recheck after the caller resumes; Stop or a rebind may have raced the proof. */
+function inputOwnershipStillCurrent(session: BoundSession, guard: RetryGuard | undefined): boolean {
+  return sessions.get(session.threadId) === session && !liveTurns.has(session.threadId) &&
+    session.retryGuard === guard && !session.retryGuardUnknown && !session.cancelVerifyingStart &&
+    !unconfirmedStops.has(session.sessionId) && !expiredRecoverySessions.has(session.sessionId);
+}
+
+/** Verify the expired execution before accepting a new turn; never replay it. */
+async function verifyExpiredRecovery(active: OpenCodeClient, session: BoundSession): Promise<boolean> {
+  const record = expiredRecoveryRecords.get(session.sessionId);
+  if (!record?.inputId || record.ambiguousWrite) return false;
+  const epoch = connectionEpoch;
+  const stillCurrent = () => connectionIsCurrent(active, epoch) &&
+    sessions.get(session.threadId) === session && !liveTurns.has(session.threadId) &&
+    expiredRecoveryRecords.get(session.sessionId) === record && expiredRecoverySessions.has(session.sessionId) && !session.cancelVerifyingStart;
+  try {
+    const readLog = async () => {
+      try { return await active.sessionLog?.(session.sessionId); }
+      catch { return undefined; }
+    };
+    const log = await readLog();
+    if (!stillCurrent()) return false;
+    const delivered = deliveryIndex(log, record.inputId);
+    const last = log?.retained ? log.events.at(-1) : undefined;
+    if (log?.retained && (delivered < 0 || !last?.id?.startsWith("evt_") ||
+        log.events.slice(delivered + 1).some(event => event.type === "session.inbox.delivered") ||
+        !terminalOutcome(last))) return false;
+    const children = await active.sessionChildren(session.sessionId, session.cwd);
+    if (!Array.isArray(children) || !stillCurrent()) return false;
+    // A later child execution is indistinguishable here, so require every child idle.
+    for (const child of children) {
+      if (!child.id || !await sessionIsQuiescent(active, { ...session, sessionId: child.id }, stillCurrent)) return false;
+    }
+    const history = await readRecoveryHistory(active, session.sessionId, "expired-verification", record.inputId);
+    const index = history.findIndex(message => message.info.id === record.inputId && message.info.role === "user");
+    const remaining = history.slice(index + 1);
+    let terminal = -1;
+    for (let i = remaining.length - 1; i >= 0; i--) {
+      if (remaining[i]?.info.role === "idle") { terminal = i; break; }
+    }
+    const marker = remaining[terminal];
+    const outcome = terminalOutcome(last);
+    if (index < 0 || history.filter(message => message.info.role === "user" && message.info.id === record.inputId).length !== 1 ||
+        terminal < 0 || typeof marker?.info.id !== "string" || !marker.info.id.startsWith("msg_") ||
+        (last ? marker.info.id !== last.id!.replace(/^evt_/, "msg_") || marker.info.outcome !== outcome
+          : marker.info.outcome !== "succeeded" && marker.info.outcome !== "failed") ||
+        remaining.slice(0, terminal).some(message => message.info.role === "user") ||
+        remaining.slice(terminal + 1).length > 0 ||
+        !stillCurrent() || !await sessionIsQuiescent(active, session, stillCurrent)) return false;
+    // Re-read history and the optional log after the activity checks. A newly
+    // delivered or completed request invalidates this snapshot, not just busy status.
+    const latestHistory = await readRecoveryHistory(active, session.sessionId, "expired-verification-final", record.inputId);
+    const identity = (messages: HydrateMessage[]) => messages.map(message => [message.info.id, message.info.role, message.info.outcome]);
+    if (JSON.stringify(identity(history)) !== JSON.stringify(identity(latestHistory)) || !stillCurrent()) return false;
+    const latest = await readLog();
+    if ((log?.retained || latest?.retained) &&
+        (!log?.retained || !latest?.retained || latest.events.at(-1)?.id !== last?.id)) return false;
+    const latestChildren = await active.sessionChildren(session.sessionId, session.cwd);
+    if (!Array.isArray(latestChildren) || latestChildren.length !== children.length ||
+        latestChildren.some(child => !children.some(previous => previous.id === child.id))) return false;
+    for (const child of latestChildren) {
+      if (!child.id || !await sessionIsQuiescent(active, { ...session, sessionId: child.id }, stillCurrent)) return false;
+    }
+    if (!await sessionIsQuiescent(active, session, stillCurrent) || !stillCurrent()) return false;
+    const retired = new Set(expiredTerminalEvents.get(session.sessionId) ?? []);
+    for (const message of remaining) {
+      if (message.info.role === "idle" && typeof message.info.id === "string" && message.info.id.startsWith("msg_")) {
+        retired.add(message.info.id.replace(/^msg_/, "evt_"));
+      }
+    }
+    if (latest?.retained) for (const event of latest.events.slice(delivered)) {
+      if (event.id?.startsWith("evt_") && /^session\.execution\.(succeeded|failed|interrupted)$/.test(event.type)) retired.add(event.id);
+    }
+    if (!writeRecoveryRecord({ version: 1, threadId: session.threadId, sessionId: session.sessionId, state: "verified", retiredTerminals: [...retired] })) return false;
+    // The expired execution may itself have been the accepted retry. Its
+    // correlated successful terminal supersedes the older failure guard.
+    const guard = session.retryGuard;
+    if (guard && guard.inputId !== record.inputId && marker.info.outcome === "succeeded" && !retireRetryGuard(session, guard)) return false;
+    expiredTerminalEvents.set(session.sessionId, retired);
+    expiredRecoveryRecords.delete(session.sessionId);
+    expiredRecoverySessions.delete(session.sessionId);
+    session.verifyReattachedInput = true;
+    return true;
+  } catch { return false; }
+}
+
+/** A terminal marker alone does not exclude newer or pending work. */
+async function confirmedRetryableFailure(
+  active: OpenCodeClient,
+  live: LiveTurn,
+  terminal: HydrateMessage,
+): Promise<ProviderErrorInfo | undefined> {
+  const info = retryableTerminalError(terminal.info.error);
+  const inputId = live.pollUserMessageId;
+  const markerId = terminal.info.id;
+  const session = sessions.get(live.threadId);
+  if (!info || !inputId || !markerId?.startsWith("msg_") || !active.sessionLog || !active.sessionInbox ||
+      !session || session.sessionId !== live.sessionId ||
+      !live.promptIssued || live.bindOnly || live.compacting || live.slashCommand || live.steerRestart || live.inputVersion || live.restartSteers?.size || live.restartAmbiguousWrite ||
+      live.stopping || live.handoffBlocked || live.ambiguousInitialPrompt || live.ambiguousPrompt ||
+      live.pendingPrompts.length || live.dispatchingQueued || live.steerWrites || live.liveChildIds.size) return undefined;
+  const epoch = connectionEpoch;
+  const inputVersion = live.inputVersion;
+  const unchanged = () => connectionIsCurrent(active, epoch) &&
+    sessions.get(live.threadId) === session && liveTurns.get(live.threadId) === live && !live.parentBoundaryEmitted && !live.stopping &&
+    live.pollUserMessageId === inputId && live.inputVersion === inputVersion && !live.restartSteers?.size && !live.restartAmbiguousWrite && !live.compacting && !live.slashCommand && !live.steerRestart &&
+    !live.handoffBlocked && !live.ambiguousInitialPrompt && !live.ambiguousPrompt &&
+    live.pendingPrompts.length === 0 && !live.dispatchingQueued && !live.steerWrites && live.liveChildIds.size === 0 &&
+    ![...pendingQuestion.values(), ...pendingPermission.values()].some((p) => p.threadId === live.threadId && (p.status === "pending" || p.response));
+  try {
+    const guard = { inputId, markerId };
+    const log = await active.sessionLog(live.sessionId);
+    if (!unchanged() || !retryLogOwnsFailure(log, guard, info) || !await sessionIsQuiescent(active, session, unchanged)) return undefined;
+    const latest = await active.sessionLog?.(live.sessionId);
+    return unchanged() && retryLogOwnsFailure(latest, guard, info) ? info : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function closeLiveTurn(
   threadId: string,
   status: "failed" | "interrupted",
   message?: string,
+  errorInfo?: ProviderErrorInfo,
 ): void {
   const live = liveTurns.get(threadId);
   if (!live || live.parentBoundaryEmitted) {
@@ -915,6 +1519,7 @@ function closeLiveTurn(
   dropLiveTurn(threadId);
   emitDeltas(threadId, [
     ...flushed,
+    ...(status === "failed" ? [finalProviderError(message ?? "OpenCode session error", errorInfo)] : []),
     {
       kind: "turn.boundary",
       status,
@@ -946,45 +1551,287 @@ function rememberSteerTerminal(
   );
 }
 
-function serveLost(message: string): void {
-  const had = Boolean(client || subscriptions.size > 0);
-  dropSubscriptions();
-  client = undefined;
-  failLiveTurns(message);
-  if (!had) return;
-  notify(BRIDGE_NOTIFICATION_METHODS.providerRecovery, {
-    kind: "restartRecommended",
-    message,
-    retryable: true,
-  });
+function clearOutage(stable = false): void {
+  if (stableStreamTimer) clearTimeout(stableStreamTimer);
+  if (outageTimer) clearTimeout(outageTimer);
+  stableStreamTimer = undefined;
+  outageTimer = undefined;
+  outageNoticeDue = false;
+  reconnectAttempts = 0;
+  reconnectDelay = INITIAL_RETRY_MS;
+  streamStable = stable;
+  if (stable) {
+    for (const live of liveTurns.values()) {
+      clearResolvedRecoveryClock(live);
+    }
+  }
 }
 
-async function onStreamClosed(
-  message: string,
-  directory?: string,
-): Promise<void> {
-  const key = directory?.trim() ?? "";
-  subscriptions.delete(key);
-  debugLog(`sse off dir=${key || "-"}`);
-  if (reconnecting) return;
-  reconnecting = true;
-  try {
-    const active = client;
-    if (active) {
+/** Stability alone must not erase the deadline of an unresolved turn. */
+function clearResolvedRecoveryClock(live: LiveTurn): void {
+  if (!streamStable || reconnectNeeded || live.recoveryUncertain || recoveryTimeout.isPending(live) || live.recoverySince === undefined) return;
+  live.recoverySince = undefined;
+  if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+}
+
+function showOutageWarning(): void {
+  outageNoticeDue = false;
+  for (const [threadId, live] of liveTurns) {
+    if (live.parentBoundaryEmitted || live.recoveryWarned || !live.recoveryUncertain) continue;
+    live.recoveryWarned = true;
+    emitDeltas(threadId, [{
+      kind: "provider.warning",
+      category: "general",
+      summary: "OpenCode connection interrupted",
+      details: "BB is reconnecting. Your task may still be running. Wait before sending the prompt again.",
+      vouchedTurn: true,
+    }]);
+  }
+}
+
+function beginTurnRecovery(live: LiveTurn): void {
+  // After an outage a child session may contain newer work. Its old identity
+  // cannot authorize an interrupt against the whole session.
+  live.stopEligibleChildIds.clear();
+  live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+  live.stopRecoveryEvidence = undefined;
+  live.stopOwnershipUncertain = true;
+  if (!live.recoveryUncertain) {
+    live.recoveryWarned = false;
+    live.recoveryNotified = false;
+    live.recoveryAttempt = false;
+  }
+  live.recoverMissedIdle = true;
+  live.recovering = true;
+  live.recoveryUncertain = true;
+  live.idleSeen = false;
+  if (!live.unknownInterruption && !live.interruptionReason) live.terminalEventId = undefined;
+  live.recoveryPermissionsKnown = false;
+  live.recoveryQuestionsKnown = false;
+  if (live.recoveryTimer || live.recoveryWarned) return;
+  live.recoveryTimer = setTimeout(() => {
+    live.recoveryTimer = undefined;
+    if (liveTurns.get(live.threadId) !== live || !live.recoveryUncertain || live.recoveryWarned) return;
+    live.recoveryWarned = true;
+    emitDeltas(live.threadId, [{
+      kind: "provider.warning", category: "general", summary: "OpenCode connection interrupted",
+      details: "BB is waiting for evidence about your task. It may still be running; wait before resending.", vouchedTurn: true,
+    }]);
+  }, OUTAGE_NOTICE_MS);
+  live.recoveryTimer.unref?.();
+}
+
+/** A resumed status alone cannot authorize an interrupt of the whole session. */
+function stopLogOwnsInput(
+  log: Awaited<ReturnType<NonNullable<OpenCodeClient["sessionLog"]>>> | undefined,
+  inputId: string | undefined,
+): boolean {
+  const delivered = deliveryIndex(log, inputId);
+  if (!inputId || !log?.retained || delivered < 0 ||
+      log.events.filter(event => event.type === "session.inbox.delivered" && event.data?.inboxID === inputId).length !== 1 ||
+      hasLaterInput(log, delivered, inputId)) return false;
+  return !log.events.slice(delivered + 1).some(event =>
+    (event.type.startsWith("session.inbox.") &&
+      (event.data?.inboxID !== inputId || event.type === "session.inbox.enqueued" || event.type === "session.inbox.delivery.changed")) ||
+    event.type === "session.execution.succeeded" || event.type === "session.execution.failed" ||
+    (event.type === "session.execution.interrupted" && event.data?.reason !== "shutdown"));
+}
+
+function confirmRecovery(
+  live: LiveTurn,
+  result: "resumed" | "completed" | "interaction",
+  stopEvidence?: { active: OpenCodeClient; epoch: number; inputId: string },
+): void {
+  if (result === "resumed" && stopEvidence && client === stopEvidence.active &&
+      connectionEpoch === stopEvidence.epoch && !reconnectNeeded &&
+      liveTurns.get(live.threadId) === live && !live.stopping &&
+      live.pollUserMessageId === stopEvidence.inputId) {
+    live.stopRecoveryEvidence = { epoch: stopEvidence.epoch, inputId: stopEvidence.inputId };
+    live.stopOwnershipUncertain = false;
+  } else {
+    live.stopRecoveryEvidence = undefined;
+    live.stopOwnershipUncertain = true;
+  }
+  recoveryTimeout.recovered(live);
+  live.recoveryUncertain = false;
+  clearResolvedRecoveryClock(live);
+  if (result === "resumed") void drainNativeSteers(live);
+  if (live.recoveryTimer) clearTimeout(live.recoveryTimer);
+  live.recoveryTimer = undefined;
+  if (live.recoveryNotified || (!live.recoveryAttempt && !live.recoveryWarned)) return;
+  live.recoveryNotified = true;
+  const summary = result === "resumed" ? "OpenCode resumed work" : result === "completed" ? "OpenCode completed the task" : "OpenCode interaction restored";
+  emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary, details: "BB is following the original task.", vouchedTurn: true }]);
+  debugLog(`turn-recovery reason=${result} decision=confirmed`);
+}
+
+function showUnconfirmedStop(threadId: string): void {
+  emitDeltas(threadId, [{
+    kind: "provider.warning",
+    category: "general",
+    summary: "OpenCode stop unconfirmed",
+    details: "BB cannot confirm the remote stop. OpenCode may resume before reconnecting; check the session before retrying or continuing.",
+    vouchedTurn: true,
+  }]);
+}
+
+function trackOutage(): void {
+  streamStable = false;
+  if (stableStreamTimer) clearTimeout(stableStreamTimer);
+  stableStreamTimer = undefined;
+  for (const childId of backgroundChildren.keys()) recoveringChildren.add(childId);
+  for (const live of liveTurns.values()) {
+    for (const childId of live.liveChildIds) recoveringChildren.add(childId);
+  }
+  for (const live of liveTurns.values()) {
+    beginTurnRecovery(live);
+    live.recoverySince ??= deps.now?.() ?? Date.now();
+    if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+    recoveryTimeout.lost(live, live.recoverySince);
+  }
+  if (outageNoticeDue) showOutageWarning();
+  if (outageTimer) return;
+  // Keep the handle until stability is confirmed: one notice per outage.
+  outageTimer = setTimeout(() => {
+    if (stableStreamTimer) outageNoticeDue = true;
+    else showOutageWarning();
+  }, OUTAGE_NOTICE_MS);
+  outageTimer.unref?.();
+}
+
+function cancelReconnect(): void {
+  connectionEpoch += 1;
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectTimer = undefined;
+  reconnectPromise = undefined;
+  ensurePromise = undefined;
+  clearOutage();
+  reconnectNeeded = false;
+}
+
+/** Recover subscriptions in the background without closing turns or replaying writes. */
+function scheduleReconnect(): void {
+  if (reconnectTimer || reconnectPromise || !dataDir) return;
+  // Idle bridges can rediscover on the next command. Keep watching ongoing
+  // work and unanswered interactions until recovery or bridge disposal.
+  if (reconnectAttempts >= IDLE_RETRY_LIMIT && !liveTurns.size && !unconfirmedStops.size &&
+      ![...pendingQuestion.values(), ...pendingPermission.values()].some(p => p.status === "pending")) {
+    clearOutage();
+    reconnectNeeded = false;
+    return;
+  }
+  reconnectAttempts++;
+  trackOutage();
+  const epoch = connectionEpoch;
+  const wait = reconnectDelay;
+  reconnectDelay = Math.min(reconnectDelay * 2, MAX_RETRY_MS);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = undefined;
+    const pending = (async () => {
       try {
-        const health = await active.health();
-        if (health.healthy && key) {
-          await ensureSubscribed(active, key);
+        if (ensurePromise) await ensurePromise.catch(() => undefined);
+        if (epoch !== connectionEpoch) return;
+        reconnectNeeded = false;
+        // A foreground request may already have rediscovered the service.
+        if (!client) await attemptAttach(dataDir, epoch);
+        const active = client;
+        if (!active || epoch !== connectionEpoch) return;
+        const gates = [...new Set([...sessions.values()].map((session) => session.cwd.trim()).filter(Boolean))];
+        for (const directory of gates) recoveryStreamGates.set(directory, { active, events: [] });
+        await resubscribeBoundDirectories(active);
+        if (epoch !== connectionEpoch) return;
+        if (reconnectNeeded) {
+          dropSubscriptions();
+          client = undefined;
           return;
         }
-        if (health.healthy) return;
+        // A response remains owned by the queue until the server confirms it.
+        // An uncertain write is checked against the server before any retry.
+        for (const [id, interaction] of [...pendingQuestion, ...pendingPermission]) {
+          if (!interaction.response) continue;
+          await deliverPendingResponse(id, interaction, active);
+          if (epoch !== connectionEpoch || reconnectNeeded) return;
+        }
+        await Promise.all([...liveTurns.values()]
+          .filter((live) => !live.parentBoundaryEmitted)
+          .map((live) => reconcileActiveSession(live.sessionId)));
+        await Promise.all([...unconfirmedStops.keys()].map(reconcileStoppedSession));
+        for (const directory of gates) {
+          const gate = recoveryStreamGates.get(directory);
+          if (!gate || gate.active !== active) continue;
+          const bufferedText = new Map<string, string>();
+          while (gate.events.length && client === active && !reconnectNeeded && epoch === connectionEpoch) {
+            const event = gate.events.shift()!;
+            if (event.type === "session.next.text.delta") {
+              const properties = event.properties as { sessionID?: unknown; textID?: unknown; delta?: unknown } | undefined;
+              if (typeof properties?.sessionID === "string" && typeof properties.textID === "string" && typeof properties.delta === "string") {
+                const key = `${properties.sessionID}\0${properties.textID}`;
+                const previous = bufferedText.get(key) ?? "";
+                const next = previous + properties.delta;
+                bufferedText.set(key, next);
+                const threadId = sessionToThread.get(properties.sessionID);
+                const live = threadId ? liveTurns.get(threadId) : undefined;
+                const channel = live?.mapState.textChannelByPart.get(properties.textID);
+                const snapshot = channel ? live?.mapState.emittedText.get(channel) : undefined;
+                if (snapshot && snapshot.startsWith(previous)) {
+                  const overlap = Math.min(snapshot.length - previous.length, properties.delta.length);
+                  if (snapshot.slice(previous.length, previous.length + overlap) === properties.delta.slice(0, overlap)) {
+                    if (overlap === properties.delta.length) continue;
+                    await onOpenCodeEvent({ ...event, properties: { ...properties, delta: properties.delta.slice(overlap) } });
+                    continue;
+                  }
+                }
+              }
+            }
+            await onOpenCodeEvent(event);
+          }
+          if (recoveryStreamGates.get(directory) === gate) recoveryStreamGates.delete(directory);
+        }
       } catch {
-        /* serve is gone */
+        // Keep the live turn and its pending inputs: an unavailable service is
+        // not an authoritative terminal event. Retry after backoff.
+        if (epoch === connectionEpoch) {
+          dropSubscriptions();
+          client = undefined;
+        }
       }
-    }
-    serveLost(message);
-  } finally {
-    reconnecting = false;
+    })();
+    reconnectPromise = pending;
+    void pending.finally(() => {
+      if (reconnectPromise !== pending) return;
+      reconnectPromise = undefined;
+      // Input can arrive while the history refresh is awaiting I/O, after
+      // this attempt took its snapshot of pending interactions.
+      if (epoch === connectionEpoch && (!client || [...sessions.values()].some((session) =>
+        session.cwd.trim() && !subscriptions.has(session.cwd.trim()),
+      ) || reconnectNeeded)) {
+        dropSubscriptions();
+        client = undefined;
+        scheduleReconnect();
+      } else if (epoch === connectionEpoch && client) {
+        // subscribe() returns before a transport failure can reach the pump.
+        stableStreamTimer = setTimeout(() => clearOutage(true), STABLE_STREAM_MS);
+        stableStreamTimer.unref?.();
+        for (const [id, interaction] of [...pendingQuestion, ...pendingPermission]) {
+          if (interaction.response) void deliverPendingResponse(id, interaction, client);
+        }
+      }
+    });
+  }, wait);
+  reconnectTimer.unref?.();
+}
+
+async function onStreamClosed(directory?: string): Promise<void> {
+  debugLog(`sse off dir=${directory?.trim() || "-"}`);
+  reconnectNeeded = true;
+  // There may be multiple directory subscriptions on the same underlying
+  // stream. Tear all down once; no stale handler may remove a new subscription.
+  if (!reconnectTimer && !reconnectPromise) {
+    connectionEpoch += 1;
+    ensurePromise = undefined;
+    dropSubscriptions();
+    client = undefined;
+    scheduleReconnect();
   }
 }
 
@@ -1006,15 +1853,21 @@ async function ensureSubscribed(
     let lastMetricAt = 0;
     const pump = new OrderedEventPump(
       async (event) => {
+        if (generation !== subscriptionGeneration) return;
         if (event.type === "server.disconnected") {
-          await onStreamClosed("OpenCode event stream closed", key);
+          await onStreamClosed(key);
+          return;
+        }
+        const gate = recoveryStreamGates.get(key);
+        if (gate?.active === active) {
+          gate.events.push(event);
           return;
         }
         await onOpenCodeEvent(event);
       },
       {
-        onError(error) {
-          unknownLogLines.push(`event-handler-error ${String(error)}`);
+        onError() {
+          unknownLogLines.push("event-handler-error");
         },
         onOverload(stats) {
           overloaded = true;
@@ -1064,6 +1917,16 @@ async function ensureSubscribed(
   }
 }
 
+function subscribeInBackground(active: OpenCodeClient, directory?: string): void {
+  const generation = subscriptionGeneration;
+  const pending = directory ? ensureSubscribed(active, directory) : resubscribeBoundDirectories(active);
+  void pending.catch((error) => {
+    if (generation !== subscriptionGeneration || active !== client) return;
+    debugLog(`sse subscribe=failed cause=${error instanceof Error ? error.name : "unknown"}`);
+    void onStreamClosed(directory);
+  });
+}
+
 async function resubscribeBoundDirectories(
   active: OpenCodeClient,
 ): Promise<void> {
@@ -1084,6 +1947,7 @@ function requireSessionId(sessionId: string | undefined, action: string): string
 
 function bindSession(threadId: string, session: BoundSession): void {
   requireSessionId(session.sessionId, "bind");
+  if (session.verifyReattachedInput) restoreRetryGuard(session);
   sessions.set(threadId, session);
   sessionToThread.set(session.sessionId, threadId);
   if (!lastRevertCursors.has(session.sessionId)) {
@@ -1097,10 +1961,7 @@ function bindSession(threadId: string, session: BoundSession): void {
   void syncSessionTitle(session.sessionId);
   watchEnsureTitle(session.sessionId);
   if (client && session.cwd) {
-    void ensureSubscribed(client, session.cwd).catch((error) => {
-      unknownLogLines.push(`subscribe-error ${String(error)}`);
-      debugLog(`sse subscribe failed ${String(error)}`);
-    });
+    subscribeInBackground(client, session.cwd);
   }
 }
 
@@ -1108,13 +1969,101 @@ async function reconcileActiveSession(sessionId: string): Promise<void> {
   if (pollInFlight.has(sessionId)) return;
   pollInFlight.add(sessionId);
   try {
+    const active = client;
+    const threadId = sessionToThread.get(sessionId);
+    const live = threadId ? liveTurns.get(threadId) : undefined;
+    if (active && live?.recovering && !reconnectNeeded) {
+      const epoch = connectionEpoch;
+      try {
+        await active.getSession(sessionId);
+      } catch (error) {
+        if (isMissingSession(error) && client === active && connectionEpoch === epoch &&
+            !reconnectNeeded && threadId && liveTurns.get(threadId) === live) {
+          debugLog("turn-recovery reason=missing-session decision=failed");
+          closeLiveTurn(threadId, "failed", "OpenCode session not found; no replacement was created.");
+        }
+        return;
+      }
+    }
+    if (active && live?.restoringPlugin && live.pollUserMessageId) {
+      try {
+        const history = await readRecoveryHistory(active, sessionId, "restart-interaction", live.pollUserMessageId);
+        const owned = history.some(message => message.info.id === live.pollUserMessageId && message.info.role === "user") && lastUserBelongsToTurn(live, history);
+        live.restoredOwnershipUncertain = !owned;
+        live.restoredInteractionSafe = owned && await active.sessionIsRunning(sessionId, boundDirectory(sessionId));
+      } catch { live.restoredInteractionSafe = false; }
+      if (client !== active || !threadId || liveTurns.get(threadId) !== live || reconnectNeeded) return;
+    }
+    if (active && !reconnectNeeded) {
+      for (const [id, pending] of [...pendingQuestion, ...pendingPermission]) {
+        if (pending.sessionId !== sessionId || !pending.response) continue;
+        await deliverPendingResponse(id, pending, active);
+        if (client !== active || reconnectNeeded) return;
+      }
+    }
     await syncSessionTitle(sessionId);
     await syncPendingPermissions(sessionId);
+    await syncPendingQuestions(sessionId);
     await syncLiveTurnParts(sessionId);
     await syncSessionRevert(sessionId);
     await syncSessionTodos(sessionId);
   } finally {
     pollInFlight.delete(sessionId);
+  }
+}
+
+/** Confirm a terminal for the stopped prompt from the public ordered log only. */
+async function reconcileStoppedSession(sessionId: string): Promise<void> {
+  const stop = unconfirmedStops.get(sessionId);
+  const active = client;
+  if (!stop || stop.checking || stop.ambiguousWrite || stop.initialPromptInFlight || !stop.inputId || !active?.sessionLog || reconnectNeeded) return;
+  stop.checking = true;
+  const epoch = connectionEpoch;
+  try {
+    const log = await active.sessionLog(sessionId);
+    if (!log.retained || client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+        unconfirmedStops.get(sessionId) !== stop) return;
+    const input = log.events.findIndex((event) =>
+      event.type === "session.inbox.delivered" && event.data?.inboxID === stop.inputId);
+    if (input < 0) return;
+    for (const event of log.events.slice(input + 1)) {
+      if (event.type === "session.inbox.delivered") return;
+      // An execution start after shutdown is a different attempt. Without a
+      // per-execution identity it is not proof that its terminal belongs to
+      // the stopped request rather than another client's work.
+      if (event.type === "session.execution.started" ||
+          (event.type === "session.execution.interrupted" && event.data?.reason === "shutdown")) return;
+      const outcome = terminalOutcome(event);
+      if (!outcome) continue;
+      if (!event.id?.startsWith("evt_")) return;
+      const history = await readRecoveryHistory(active, sessionId, "stop-verification", stop.inputId);
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+          unconfirmedStops.get(sessionId) !== stop) return;
+      const inputIndex = history.findIndex((message) => message.info.id === stop.inputId && message.info.role === "user");
+      if (inputIndex < 0) return;
+      const tail = history.slice(inputIndex + 1);
+      const marker = tail.findIndex((message) => message.info.id === event.id!.replace(/^evt_/, "msg_") &&
+        message.info.role === "idle" && message.info.outcome === outcome);
+      if (marker < 0 || tail.slice(0, marker).some((message) => message.info.role === "user" || message.info.role === "idle")) return;
+      const remainder = tail.slice(marker + 1);
+      const nextUser = remainder.findIndex((message) => message.info.role === "user");
+      if ((nextUser < 0 ? remainder : remainder.slice(0, nextUser)).some((message) => message.info.role === "idle")) return;
+      unconfirmedStops.delete(sessionId);
+      retireRecoveryRecord(stop.threadId);
+      emitDeltas(stop.threadId, [{
+        kind: "provider.warning",
+        category: "general",
+        summary: outcome === "succeeded" ? "OpenCode completed after Stop" : outcome === "failed" ? "OpenCode failed after Stop" : "OpenCode interruption confirmed",
+        details: "The original task is no longer running. Check the OpenCode session for its final state.",
+        vouchedTurn: true,
+      }]);
+      debugLog(`stop-verification decision=${outcome === "succeeded" ? "completed" : outcome}`);
+      return;
+    }
+  } catch {
+    // Missing or unavailable evidence never confirms a stop.
+  } finally {
+    stop.checking = false;
   }
 }
 
@@ -1135,6 +2084,11 @@ function startTitlePoller(): void {
       activeSessionIds.add(pending.sessionId);
     }
     void Promise.all([...activeSessionIds].map(reconcileActiveSession));
+    void Promise.all([...unconfirmedStops.keys()].map(reconcileStoppedSession));
+    if (client && !reconnectNeeded) {
+      const active = client;
+      for (const [id, terminal] of pendingChildTerminals) void settleObservedChild(id, terminal, active);
+    }
   }, 800);
   titleTimer.unref?.();
 }
@@ -1150,7 +2104,25 @@ function currentAssistantMessages(
   messages: readonly HydrateMessage[],
 ): HydrateMessage[] {
   if (live.bindOnly) {
+    if (live.pollUserMessageId) {
+      const start = messages.findIndex(message => message.info.role === "user" && message.info.id === live.pollUserMessageId);
+      if (start < 0) return [];
+      const tail = messages.slice(start + 1);
+      const end = tail.findIndex(message => message.info.role === "user" || message.info.role === "idle");
+      return (end < 0 ? tail : tail.slice(0, end)).filter(message => message.info.role === "assistant");
+    }
+    if (live.recovering) return [];
     return messages.filter((message) => message.info.role === "assistant");
+  }
+  if (live.slashCommand) {
+    const tail = slashCommandTail(live.slashCommand, messages);
+    if (!tail) return [];
+    const user = live.pollUserMessageId ?? live.slashCommand.messageId;
+    const index = user ? tail.findIndex((message) => message.info.id === user) : -1;
+    if (user && index < 0) return [];
+    return user
+      ? assistantsAfterLastUser(tail.slice(index))
+      : tail.filter((message) => message.info.role === "assistant");
   }
   const userMessageId = live.pollUserMessageId;
   if (!userMessageId) return assistantsAfterLastUser(messages);
@@ -1159,16 +2131,38 @@ function currentAssistantMessages(
       message.info.role === "user" && message.info.id === userMessageId,
   );
   if (boundary < 0) return [];
+  if (live.recovering || live.admittedNativeSteers?.size) {
+    const tail = messages.slice(boundary + 1);
+    const end = tail.findIndex((message) => message.info.role === "idle" ||
+      (message.info.role === "user" && !live.admittedNativeSteers?.has(String(message.info.id))));
+    return (end < 0 ? tail : tail.slice(0, end)).filter((message) => message.info.role === "assistant");
+  }
   if (
     messages
       .slice(boundary + 1)
-      .some((message) => message.info.role === "user")
+      .some((message) => message.info.role === "user" && !live.admittedNativeSteers?.has(String(message.info.id)))
   ) {
     return [];
   }
   return messages
     .slice(boundary + 1)
     .filter((message) => message.info.role === "assistant");
+}
+
+function lastUserBelongsToTurn(live: LiveTurn, messages: readonly HydrateMessage[]): boolean {
+  const last = lastUserMessageId(messages);
+  return last === live.pollUserMessageId || Boolean(last && live.admittedNativeSteers?.has(last));
+}
+
+/** A missing baseline in a bounded history is unknown, never a new command. */
+function slashCommandTail(
+  slash: SlashCommandState,
+  messages: readonly HydrateMessage[],
+): HydrateMessage[] | undefined {
+  if (slash.emptyHistory) return [...messages];
+  if (!slash.previousMessageId) return undefined;
+  const index = messages.findIndex((message) => message.info.id === slash.previousMessageId);
+  return index < 0 ? undefined : messages.slice(index + 1);
 }
 
 function closePendingAgentText(live: LiveTurn): ThreadDelta[] {
@@ -1195,18 +2189,52 @@ export async function syncLiveTurnParts(sessionId: string): Promise<boolean> {
   if (!live || live.parentBoundaryEmitted || live.sessionId !== sessionId) {
     return false;
   }
+  const active = client;
+  const epoch = connectionEpoch;
+  const stopEvidenceRevision = live.stopEvidenceRevision;
   try {
-    const messages = await readSessionMessages(
-      client,
-      sessionId,
-      "live",
-      RECONCILE_HISTORY_LIMIT,
-    );
+    const stillCurrent = () => connectionIsCurrent(active, epoch) &&
+      liveTurns.get(threadId) === live && !live.parentBoundaryEmitted;
+    const messages = live.recovering
+      ? await readRecoveryHistory(active, sessionId, "live", live.pollUserMessageId)
+      : await readSessionMessages(active, sessionId, "live", RECONCILE_HISTORY_LIMIT);
+    if (!stillCurrent()) return false;
+    if (live.stopRecoveryEvidence) {
+      const start = messages.findIndex(message => message.info.id === live.stopRecoveryEvidence?.inputId && message.info.role === "user");
+      if (start < 0 || messages.slice(start + 1).some(message => message.info.role === "user" || message.info.role === "idle")) {
+        live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+        live.stopRecoveryEvidence = undefined;
+        live.stopOwnershipUncertain = true;
+      }
+    }
+    await reconcileNativeSteers(active, live, messages);
+    if (!stillCurrent()) return false;
+    // Do not guess whether previously streamed bytes were already shown.
+    if (!restoreLiveOutput(live, messages)) return false;
+    if (live.pollUserMessageId && !live.restoredOwnershipUncertain && !live.restoredPermissionUncertain && !live.restoredQuestionUncertain &&
+        live.recoveryPermissionsKnown && live.recoveryQuestionsKnown) live.restoringPlugin = false;
     const leftovers: ThreadDelta[] = [];
     for (const message of messages) {
       if (message.info.role === "user" && typeof message.info.id === "string") {
         live.userMessageIds.add(message.info.id);
       }
+    }
+    const slashTail = live.slashCommand
+      ? slashCommandTail(live.slashCommand, messages)
+      : undefined;
+    if (live.slashCommand) {
+      const newUserId = slashTail?.find((message) =>
+        message.info.role === "user" && typeof message.info.id === "string",
+      )?.info.id;
+      if (newUserId && live.slashCommand.accepted) {
+        live.slashCommand.messageId = newUserId;
+        live.pollUserMessageId ??= newUserId;
+        live.turnUserMessageId ??= newUserId;
+      }
+      if (!slashTail) return false;
+      // The command API exposes no correlation ID; other clients' activity
+      // cannot prove an ambiguously delivered command was accepted.
+      if (!live.slashCommand.accepted) return false;
     }
     // Poll only after OpenCode has persisted the exact user message dispatched
     // for this BB turn. A bounded tail may contain only assistant step messages,
@@ -1214,8 +2242,9 @@ export async function syncLiveTurnParts(sessionId: string): Promise<boolean> {
     if (
       live.promptIssued &&
       !live.bindOnly &&
-      (!live.pollUserMessageId ||
-        lastUserMessageId(messages) !== live.pollUserMessageId)
+      (!live.recovering && !live.admittedNativeSteers?.size && !live.pendingNativeSteers?.length && !live.uncertainNativeSteer && (live.slashCommand
+        ? Boolean(live.pollUserMessageId && lastUserMessageId(messages) !== live.pollUserMessageId)
+        : (!live.pollUserMessageId || lastUserMessageId(messages) !== live.pollUserMessageId)))
     ) {
       return false;
     }
@@ -1225,10 +2254,21 @@ export async function syncLiveTurnParts(sessionId: string): Promise<boolean> {
     for (const message of assistantMessages) {
       for (const part of message.parts) {
         rememberTaskChild(live, part);
-        if (
-          streamedText &&
-          (part.type === "text" || part.type === "text-delta")
-        ) {
+        if (live.recovering && part.type === "text" && part.id && !live.mapState.textChannelByPart.has(part.id)) {
+          // V2 text IDs are stable across live events and history. Identical
+          // text in a different step is not a replay of an earlier part.
+          live.mapState.textChannelByPart.set(part.id, `assistant:${live.mapState.nextTextSeq++}`);
+        }
+        if (!live.recovering && part.type === "text" && part.id?.startsWith("msg_") && typeof part.text === "string" &&
+            !live.streamTextSeen?.has(part.id) && !live.mapState.textChannelByPart.has(part.id)) {
+          (live.historyTextCandidates ??= new Set()).add(part.id);
+          if (live.streamTextStarted?.has(part.id)) {
+            (live.historyTextAhead ??= new Map()).set(part.id, { snapshot: part.text, received: "" });
+          }
+        }
+        const ahead = part.id ? live.historyTextAhead?.get(part.id) : undefined;
+        if (ahead && typeof part.text === "string" && part.text.startsWith(ahead.snapshot)) ahead.snapshot = part.text;
+        if (streamedText && !live.recovering && (part.type === "text" || part.type === "text-delta")) {
           continue;
         }
         leftovers.push(
@@ -1247,7 +2287,9 @@ export async function syncLiveTurnParts(sessionId: string): Promise<boolean> {
     try {
       const children = await client.sessionChildren(sessionId);
       for (const child of children) {
+        const newlyObserved = !live.liveChildIds.has(child.id);
         live.liveChildIds.add(child.id);
+        if (newlyObserved && (live.promptIssued || live.bindOnly)) persistLiveRecovery(live);
         if (!live.childWork.has(child.id)) {
           for (const message of messages) {
             for (const part of message.parts) {
@@ -1277,16 +2319,252 @@ export async function syncLiveTurnParts(sessionId: string): Promise<boolean> {
     } catch {
       /* children are best-effort; parent leftovers still apply */
     }
+    if (!stillCurrent()) return false;
     await maybeFailUncardedWrite(sessionId, messages);
-    if (leftovers.length > 0) emitDeltas(threadId, leftovers);
+    if (!stillCurrent()) return false;
+    if (leftovers.length > 0) {
+      if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+      emitDeltas(threadId, leftovers);
+    }
     await completeBindOnlyIfIdle(threadId, sessionId, messages);
     const current = liveTurns.get(threadId);
+    if (current?.bindOnly && current.recoveryUncertain && current.pollUserMessageId &&
+        lastUserBelongsToTurn(current, messages) && messages.some(message => message.info.id === current.pollUserMessageId)) {
+      try {
+        const inbox = await active.sessionInbox?.(sessionId);
+        const log = await active.sessionLog?.(sessionId);
+        const delivered = deliveryIndex(log, current.pollUserMessageId);
+        const newer = hasLaterInput(log, delivered, current.pollUserMessageId);
+        if (log?.retained && delivered >= 0 && !newer && Array.isArray(inbox) && !inbox.length &&
+            await active.sessionIsRunning(sessionId, boundDirectory(sessionId)) && stillCurrent()) confirmRecovery(current, "resumed");
+      } catch { /* Activity is not known. */ }
+    }
+    if (current?.bindOnly && current.recovering && current.recoveryPermissionsKnown && current.recoveryQuestionsKnown &&
+        !current.restoredAmbiguousWrite && !current.restoredPermissionUncertain && !current.restoredQuestionUncertain && active.sessionLog) {
+      // Bind-only children were started by OpenCode, so the bridge has no
+      // preallocated input ID. Do not equate the latest session result with
+      // the original child unless its input identity was observed beforehand.
+      try {
+        if (!current.pollUserMessageId) return leftovers.length > 0;
+        const log = await active.sessionLog(sessionId);
+        const last = log.events.at(-1);
+        const outcome = terminalOutcome(last);
+        const marker = last?.id?.replace(/^evt_/, "msg_");
+        const inbox = await active.sessionInbox?.(sessionId);
+        const running = await active.sessionIsRunning(sessionId, boundDirectory(sessionId));
+        const waiting = [...pendingQuestion.values(), ...pendingPermission.values()].some(p => p.threadId === threadId && (p.status === "pending" || p.response));
+        const delivered = deliveryIndex(log, current.pollUserMessageId);
+        const laterInput = hasLaterInput(log, delivered, current.pollUserMessageId);
+        if (stillCurrent() && log.retained && delivered >= 0 && !laterInput && last?.id?.startsWith("evt_") && outcome && Array.isArray(inbox) && !inbox.length && !running && !waiting &&
+            messages.some(message => message.info.id === marker && message.info.role === "idle" && message.info.outcome === outcome)) {
+          void settleObservedChild(sessionId, { eventId: last.id, outcome, error: last.data?.error }, active);
+        }
+      } catch { /* Missing evidence leaves the observed child open. */ }
+    }
+    const promptPresent = current?.slashCommand
+      ? current.slashCommand.accepted && Boolean(slashTail?.length) &&
+        (!current.pollUserMessageId || messages.some((message) => message.info.id === current.pollUserMessageId))
+      : current?.pollUserMessageId &&
+        messages.some((message) => message.info.id === current.pollUserMessageId);
+    if (current?.ambiguousInitialPrompt && promptPresent) {
+      current.ambiguousInitialPrompt = false;
+      current.handoffBlocked = false;
+    }
+    if (current?.recovering && !current.bindOnly && current.recoveryUncertain && promptPresent && client === active &&
+          lastUserBelongsToTurn(current, messages)) {
+      try {
+        const inputId = current.pollUserMessageId;
+        const inputVersion = current.inputVersion;
+        const inputIndex = messages.findIndex(message => message.info.id === inputId && message.info.role === "user");
+        const noLaterBoundary = inputIndex >= 0 && !messages.slice(inputIndex + 1).some(message =>
+          message.info.role === "user" || message.info.role === "idle");
+        const log = noLaterBoundary && active.sessionLog ? await active.sessionLog(sessionId).catch(() => undefined) : undefined;
+        const owned = inputId && noLaterBoundary && stopLogOwnsInput(log, inputId);
+        if (await active.sessionIsRunning(sessionId, boundDirectory(sessionId)) && current.inputVersion === inputVersion &&
+            liveTurns.get(threadId) === current && connectionIsCurrent(active, epoch)) {
+          confirmRecovery(current, "resumed", owned && current.stopEvidenceRevision === stopEvidenceRevision
+            ? { active, epoch, inputId } : undefined);
+        }
+      } catch { /* An unavailable activity snapshot is not evidence. */ }
+    }
+    // A projected terminal is ordered after its input. Neither an idle status
+    // nor a completed model step proves the execution itself has finished.
+    let confirmedRecoveredSuccess = false;
+    if (current?.recovering && current.promptIssued && !current.handoffBlocked && !current.uncertainNativeSteer && !current.restoredAmbiguousWrite &&
+        !current.restoredPermissionUncertain && !current.restoredQuestionUncertain &&
+        ![...(current.restartSteers?.values() ?? [])].some(steer => !steer.admitted) &&
+        !current.steerWritesInFlight && promptPresent) {
+      // Held prompts have not been sent to OpenCode, so they do not prevent
+      // correlating the current execution's terminal. They remain held until
+      // success and the idle check below permit the existing handoff.
+      if (current.steerWrites || current.dispatchingQueued || current.settling) return leftovers.length > 0;
+      const inputVersion = current.inputVersion;
+      const inputId = current.pollUserMessageId;
+      const inputIndex = messages.findIndex(message => message.info.id === current.pollUserMessageId);
+      const tail = messages.slice(inputIndex + 1);
+      const expectedTerminal = current.terminalEventId?.replace(/^evt_/, "msg_");
+      let terminal = tail.find(message => message.info.role === "idle" &&
+        (!expectedTerminal || message.info.id === expectedTerminal));
+      let terminalEvidence: { reason?: InterruptionReason } | undefined;
+      if (current.unknownInterruption) {
+        const unknownIndex = expectedTerminal ? tail.findIndex(message => message.info.id === expectedTerminal) : -1;
+        terminal = undefined;
+        for (const candidate of tail.slice(Math.max(0, unknownIndex))) {
+          if (candidate.info.role === "user" && !current.admittedNativeSteers?.has(String(candidate.info.id))) break;
+          if (candidate.info.role !== "idle") continue;
+          const evidence = await retainedRecognizedTerminal(active, sessionId, current.pollUserMessageId!, candidate, current.terminalEventId, current.admittedNativeSteers);
+          if (evidence) { terminal = candidate; terminalEvidence = evidence; break; }
+        }
+      } else if (terminal && expiredTerminalEvents.get(sessionId)?.size) {
+        const eventId = terminal.info.id?.replace(/^msg_/, "evt_");
+        // A public terminal after the new input is sufficient when the log is
+        // not retained. If a log is retained, it must agree (checked below).
+        if (eventId && !expiredTerminalEvents.get(sessionId)?.has(eventId)) {
+          const needsReason = terminal.info.outcome === "interrupted" &&
+            !(terminal.info.id === expectedTerminal && current.interruptionReason);
+          let retained = false;
+          try { retained = (await active.sessionLog?.(sessionId))?.retained === true; } catch { /* use public history */ }
+          terminalEvidence = needsReason || retained
+            ? await retainedRecognizedTerminal(active, sessionId, current.pollUserMessageId!, terminal, undefined, current.admittedNativeSteers)
+            : {};
+        }
+      } else if (terminal?.info.outcome === "interrupted" &&
+          !(terminal.info.id === expectedTerminal && current.interruptionReason)) {
+        // The terminal event may have been lost along with the stream. An
+        // idle projection does not carry its reason; recover it only from the
+        // matching, ordered public execution event.
+        terminalEvidence = await retainedRecognizedTerminal(active, sessionId, current.pollUserMessageId!, terminal, undefined, current.admittedNativeSteers);
+      }
+      // An interruption found only in history can remain unresolved while a
+      // later execution finishes. Require ordered log evidence before moving
+      // past that marker, and never cross an unrelated user input.
+      if (terminal?.info.outcome === "interrupted" && !terminalEvidence?.reason &&
+          !(terminal.info.id === expectedTerminal && current.interruptionReason) && !current.unknownInterruption) {
+        const unknownEventId = terminal.info.id?.startsWith("msg_") ? terminal.info.id.replace(/^msg_/, "evt_") : undefined;
+        const remaining = tail.slice(tail.indexOf(terminal) + 1);
+        terminal = undefined;
+        terminalEvidence = undefined;
+        if (unknownEventId) {
+          for (const candidate of remaining) {
+            if (candidate.info.role === "user" && !current.admittedNativeSteers?.has(String(candidate.info.id))) break;
+            if (candidate.info.role !== "idle" ||
+                (candidate.info.id && expiredTerminalEvents.get(sessionId)?.has(candidate.info.id.replace(/^msg_/, "evt_")))) continue;
+            const evidence = await retainedRecognizedTerminal(active, sessionId, current.pollUserMessageId!, candidate, unknownEventId, current.admittedNativeSteers);
+            if (evidence) { terminal = candidate; terminalEvidence = evidence; break; }
+          }
+        }
+      }
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== current) return leftovers.length > 0;
+      if (terminal && current.recoveryPermissionsKnown && current.recoveryQuestionsKnown &&
+          (!current.unknownInterruption || terminalEvidence) &&
+          (!expiredTerminalEvents.get(sessionId)?.size || Boolean(terminalEvidence)) &&
+          !tail.slice(0, tail.indexOf(terminal)).some(message => message.info.role === "user" &&
+            !current.admittedNativeSteers?.has(String(message.info.id)))) {
+        if (!await retainedLogAllowsTerminal(active, sessionId, current.pollUserMessageId!, terminal, current.admittedNativeSteers)) return leftovers.length > 0;
+        if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== current ||
+            !current.recovering || current.pollUserMessageId !== inputId || current.dispatchingQueued || current.settling) return leftovers.length > 0;
+        const awaitingReply = [...pendingQuestion.values(), ...pendingPermission.values()].some(
+          (interaction) => interaction.threadId === threadId && interaction.status === "pending",
+        );
+        if (awaitingReply) return leftovers.length > 0;
+        // A terminal from an older execution must not close currently active
+        // work (or a new native continuation); inability to verify stays open.
+        try {
+          if (await active.sessionIsRunning(sessionId, boundDirectory(sessionId))) return leftovers.length > 0;
+        } catch { return leftovers.length > 0; }
+        if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== current || current.stopping) return leftovers.length > 0;
+        if (!current.recovering || current.pollUserMessageId !== inputId || current.dispatchingQueued || current.settling ||
+            current.inputVersion !== inputVersion || current.steerWrites || current.steerWritesInFlight || current.uncertainNativeSteer || current.handoffBlocked) return leftovers.length > 0;
+        if (current.pendingNativeSteers?.length) {
+          current.pendingNativeSteers = [];
+          emitDeltas(threadId, [{ kind: "provider.warning", category: "general", summary: "Follow-up was not delivered",
+            details: "The original task finished before the correction could be sent. Review the result before continuing.", vouchedTurn: true }]);
+        }
+        if (terminal.info.outcome === "succeeded") {
+          // A correlated terminal proves an earlier ambiguous prompt arrived.
+          current.promptAccepted = true;
+          retireRetryGuardForLive(current, true);
+          confirmRecovery(current, "completed");
+          current.recovering = false;
+          current.idleSeen = true;
+          confirmedRecoveredSuccess = true;
+        } else if (terminal.info.outcome === "failed" || terminal.info.outcome === "interrupted") {
+          const reason = terminal.info.outcome === "interrupted"
+            ? (terminalEvidence?.reason ?? (terminal.info.id === expectedTerminal ? current.interruptionReason : undefined))
+            : undefined;
+          if (terminal.info.outcome === "interrupted" && !reason) return leftovers.length > 0;
+          const described = describeSessionError(terminal.info.error);
+          let errorInfo = terminal.info.outcome === "failed"
+            ? await confirmedRetryableFailure(active, current, terminal)
+            : undefined;
+          if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== current || current.stopping) return leftovers.length > 0;
+          if (!current.recovering || current.pollUserMessageId !== inputId || current.dispatchingQueued || current.settling ||
+              current.inputVersion !== inputVersion || current.steerWrites || current.steerWritesInFlight || current.uncertainNativeSteer || current.pendingNativeSteers?.length || current.handoffBlocked) return leftovers.length > 0;
+          if (terminal.info.outcome === "failed" && nativeRecoveryExhausted(terminal.info.error)) {
+            emitDeltas(threadId, [{ kind: "provider.warning", category: "general", summary: "OpenCode recovery exhausted", details: "Automatic recovery stopped. Check the session before manually choosing Retry or Continue.", vouchedTurn: true }]);
+          }
+          if (errorInfo && current.pollUserMessageId && terminal.info.id) {
+            const bound = sessions.get(threadId);
+            if (!bound || bound.sessionId !== sessionId || !persistRetryGuard(bound, { inputId: current.pollUserMessageId, markerId: terminal.info.id })) errorInfo = undefined;
+          }
+          if (reason) {
+            emitDeltas(threadId, [{ kind: "provider.warning", category: "general", summary: "OpenCode execution interrupted",
+              details: `OpenCode reported the interruption reason: ${reason}.`, vouchedTurn: true }]);
+            debugLog(`turn-recovery reason=${reason} decision=interrupted`);
+          }
+          if (current.pendingPrompts.length) {
+            const ids = current.pendingPrompts.map(prompt => prompt.clientRequestId).filter(Boolean).join(", ");
+            emitDeltas(threadId, [{ kind: "provider.warning", category: "general", summary: "Queued input not delivered",
+              details: `The original task ended before the held input was sent. Review the unaccepted input before resending. Held request IDs: ${ids || "unavailable"}`,
+              vouchedTurn: true }]);
+          }
+          closeLiveTurn(threadId, terminal.info.outcome === "failed" ? "failed" : "interrupted", described.message, errorInfo);
+          return leftovers.length > 0;
+        }
+      }
+    }
+    if (current?.idleSeen && !current.handoffBlocked && client) {
+      current.idleSeen = false;
+      if (confirmedRecoveredSuccess && expiredTerminalEvents.get(sessionId)?.size) {
+        await settleIssuedTurn(threadId, sessionId, active);
+        return leftovers.length > 0;
+      }
+      await onOpenCodeEvent({ type: "session.idle", properties: { sessionID: sessionId } });
+      return leftovers.length > 0;
+    }
     if (current?.steerRestart?.phase === "running") {
       await settleIssuedTurn(threadId, sessionId, client);
     }
     return leftovers.length > 0;
   } catch {
     return false;
+  }
+}
+
+/** Recover a recognized terminal and its reason from the ordered public log. */
+async function retainedRecognizedTerminal(
+  active: OpenCodeClient, sessionId: string, inputId: string, marker: HydrateMessage, unknownEventId?: string, steers?: ReadonlySet<string>,
+): Promise<{ reason?: InterruptionReason } | undefined> {
+  const markerId = marker.info.id;
+  if (!active.sessionLog || !markerId?.startsWith("msg_")) return undefined;
+  try {
+    const log = await active.sessionLog(sessionId);
+    if (!log.retained) return undefined;
+    const evidence = correlatedTerminal(log, inputId, markerId, steers, unknownEventId);
+    return evidence?.outcome === marker.info.outcome ? evidence : undefined;
+  } catch { return undefined; }
+}
+
+/** Use ordered public events when retained. A missing or unavailable log is not negative evidence. */
+async function retainedLogAllowsTerminal(active: OpenCodeClient, sessionId: string, inputId: string, marker: HydrateMessage, steers?: ReadonlySet<string>): Promise<boolean> {
+  if (!active.sessionLog) return true;
+  try {
+    const log = await active.sessionLog(sessionId);
+    if (!log.retained) return true;
+    const evidence = correlatedTerminal(log, inputId, marker.info.id, steers);
+    return !!evidence && evidence.outcome === marker.info.outcome;
+  } catch {
+    return true;
   }
 }
 
@@ -1339,16 +2617,52 @@ async function syncPendingPermissions(sessionId: string): Promise<void> {
   const live = liveTurns.get(threadId);
   if (!live || live.parentBoundaryEmitted) return;
   try {
-    const pending = await client.listPendingPermissions(
+    const active = client;
+    const epoch = connectionEpoch;
+    const pending = await active.listPendingPermissions(
       sessionId,
       boundDirectory(sessionId),
     );
+    if (!Array.isArray(pending) || client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== live) return;
+    if (live.recovering) live.recoveryPermissionsKnown = true;
     lastPermissionCount.set(sessionId, pending.length);
+    if (live.restoringPlugin) {
+      live.restoredPermissionUncertain = !live.restoredInteractionSafe && pending.length > 0;
+      if (live.restoredPermissionUncertain) return;
+    }
     for (const ask of pending) {
       await handlePermissionAsked(ask, sessionId);
     }
+    if (live.recovering && pending.length && [...pendingPermission.values()].some(
+      (interaction) => interaction.sessionId === sessionId && interaction.status === "pending",
+    )) confirmRecovery(live, "interaction");
   } catch {
     /* list is best-effort; SSE remains the primary path */
+  }
+}
+
+async function syncPendingQuestions(sessionId: string): Promise<void> {
+  if (!client) return;
+  const threadId = sessionToThread.get(sessionId);
+  const live = threadId ? liveTurns.get(threadId) : undefined;
+  if (!threadId || !live || live.parentBoundaryEmitted) return;
+  try {
+    const active = client;
+    const epoch = connectionEpoch;
+    const pending = await active.listPendingQuestions(sessionId, boundDirectory(sessionId));
+    if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== live) return;
+    if (!Array.isArray(pending)) return;
+    if (live.recovering) live.recoveryQuestionsKnown = true;
+    if (live.restoringPlugin) {
+      live.restoredQuestionUncertain = !live.restoredInteractionSafe && pending.length > 0;
+      if (live.restoredQuestionUncertain) return;
+    }
+    for (const ask of pending) await handleQuestionAsked(ask, sessionId);
+    if (live.recovering && pending.length && [...pendingQuestion.values()].some(
+      (interaction) => interaction.sessionId === sessionId && interaction.status === "pending",
+    )) confirmRecovery(live, "interaction");
+  } catch {
+    /* A failed list says nothing about pending questions. */
   }
 }
 
@@ -1361,6 +2675,7 @@ async function maybeFailUncardedWrite(
   if (!threadId) return;
   const live = liveTurns.get(threadId);
   if (!live || live.parentBoundaryEmitted) return;
+  if (live.recovering || live.restoringPlugin) return;
   const runningTool = runningFileToolName(messages);
   const hasCard = [...pendingPermission.values()].some(
     (pending) => pending.sessionId === sessionId,
@@ -1416,6 +2731,16 @@ function providerOptions(options: unknown): Record<string, unknown> {
     return {};
   }
   return record.providerOptions as Record<string, unknown>;
+}
+
+function syncRecoveryTimeoutOption(options: unknown): void {
+  const value = providerOptions(options).recoveryTimeoutSeconds;
+  if (typeof value !== "string") return;
+  try {
+    parseRecoveryTimeout(value);
+    writeRecoveryTimeout(dataDir, value);
+    recoveryTimeout.update();
+  } catch { /* an invalid or unavailable setting is never used */ }
 }
 
 function permissionModeOf(options: unknown): string | undefined {
@@ -1505,8 +2830,8 @@ async function replayHydrate(
   }
 }
 
-function attachObservedTurn(threadId: string, sessionId: string): void {
-  if (liveTurns.has(threadId)) return;
+function attachObservedTurn(threadId: string, sessionId: string, announce = true): void {
+  if (liveTurns.has(threadId) || unconfirmedStops.has(sessionId)) return;
   liveTurns.set(threadId, {
     threadId,
     sessionId,
@@ -1515,12 +2840,13 @@ function attachObservedTurn(threadId: string, sessionId: string): void {
     textBuffers: new Map(),
     parentBoundaryEmitted: false,
     liveChildIds: new Set(),
+    stopEligibleChildIds: new Set(),
     childWork: new Map(),
     pendingPrompts: [],
     retryWarned: new Set(),
     userMessageIds: new Set(),
   });
-  emitDeltas(threadId, [{ kind: "turn.open" }]);
+  if (announce) emitDeltas(threadId, [{ kind: "turn.open" }]);
 }
 
 async function joinRunningSession(
@@ -1540,8 +2866,16 @@ function completeBindOnlyTurn(
     return false;
   }
   live.parentBoundaryEmitted = true;
+  // BB's parent notifications read completed agent messages, not text
+  // deltas. History reconciliation can leave the last text channel open.
+  // The mapped text may have advanced beyond an earlier streaming buffer.
+  for (const id of live.textBuffers.keys()) {
+    const latest = live.mapState.emittedText.get(id);
+    if (latest !== undefined) live.textBuffers.set(id, latest);
+  }
+  const flushed = closePendingAgentText(live);
   dropLiveTurn(threadId);
-  emitDeltas(threadId, [completedTurnBoundary(messages)]);
+  emitDeltas(threadId, [...flushed, completedTurnBoundary(messages)]);
   return true;
 }
 
@@ -1555,6 +2889,7 @@ async function completeBindOnlyIfIdle(
   if (!live || live.parentBoundaryEmitted || live.promptIssued || !live.bindOnly) {
     return false;
   }
+  if (live.recovering) return false;
   if (!lastAssistantSettled(messages) || !client) return false;
   try {
     if (await client.sessionIsRunning(sessionId, boundDirectory(sessionId))) {
@@ -1571,6 +2906,7 @@ async function finishBindOnlyStart(args: {
   sessionId: string;
   active: OpenCodeClient;
 }): Promise<void> {
+  if (unconfirmedStops.has(args.sessionId)) return;
   if (!liveTurns.has(args.threadId)) {
     liveTurns.set(args.threadId, {
       threadId: args.threadId,
@@ -1580,6 +2916,7 @@ async function finishBindOnlyStart(args: {
       textBuffers: new Map(),
       parentBoundaryEmitted: false,
       liveChildIds: new Set(),
+      stopEligibleChildIds: new Set(),
       childWork: new Map(),
       pendingPrompts: [],
       retryWarned: new Set(),
@@ -1591,7 +2928,23 @@ async function finishBindOnlyStart(args: {
     const live = liveTurns.get(args.threadId);
     if (live) live.bindOnly = true;
   }
+  const live = liveTurns.get(args.threadId);
+  if (live && !persistLiveRecovery(live)) {
+    failIssuedTurn(args.threadId, "Cannot persist OpenCode recovery ownership; check the existing child session.");
+    return;
+  }
   await syncLiveTurnParts(args.sessionId);
+  if (liveTurns.get(args.threadId) === live && live?.bindOnly) {
+    try {
+      const history = await readSessionMessages(args.active, args.sessionId, "child-identity", RECONCILE_HISTORY_LIMIT);
+      const users = history.filter(message => message.info.role === "user" && typeof message.info.id === "string");
+      const inputId = users.length === 1 ? users[0]?.info.id : undefined;
+      if (liveTurns.get(args.threadId) === live && inputId?.startsWith("msg_")) {
+        live.pollUserMessageId = live.turnUserMessageId = inputId;
+        persistLiveRecovery(live);
+      }
+    } catch { /* Without an input identity, keep the observed child guarded. */ }
+  }
 }
 
 async function rememberCatalogWindows(active: OpenCodeClient): Promise<void> {
@@ -1669,8 +3022,130 @@ async function onOpenCodeEvent(event: {
   properties?: unknown;
 }): Promise<void> {
   if (event.type === "server.disconnected") {
-    await onStreamClosed("OpenCode event stream closed");
+    await onStreamClosed();
     return;
+  }
+  if (event.type === "question.replied" || event.type === "question.rejected" ||
+      event.type === "permission.replied" || event.type === "permission.resolved") {
+    const raw = unwrapPermissionAsk(event.properties);
+    const record = raw && typeof raw === "object"
+      ? raw as { id?: unknown; requestID?: unknown; sessionID?: unknown }
+      : undefined;
+    if (typeof record?.sessionID === "string" && expiredRecoverySessions.has(record.sessionID)) return;
+    const requestId = record?.requestID;
+    const isQuestion = event.type.startsWith("question.");
+    const id = typeof requestId === "string" ? `${isQuestion ? "oc-q-" : "oc-perm-"}${requestId}` : "";
+    const pending = isQuestion ? pendingQuestion.get(id) : pendingPermission.get(id);
+    if (pending && record?.sessionID === pending.sessionId) {
+      pending.status = "settled";
+      if (pending.response?.state !== "sending" && pending.response?.state !== "checking") delete pending.response;
+    }
+    return;
+  }
+  const stoppedSession = eventSessionId(event);
+  if (stoppedSession && unconfirmedStops.has(stoppedSession)) return;
+  if (event.type === "session.execution.interrupted" && event.properties && typeof event.properties === "object" &&
+      (event.properties as { reason?: unknown }).reason === "shutdown") {
+    return onOpenCodeEvent({ ...event, type: "session.recovery.interrupted" });
+  }
+  let interruptionObservedAt: number | undefined;
+  if (event.type === "session.recovery.interrupted") {
+    const properties = event.properties as { reason?: unknown; eventId?: unknown; staleBeforeInputId?: unknown } | undefined;
+    const sessionId = eventSessionId(event);
+    const eventId = properties?.eventId;
+    if (properties?.reason === "shutdown") interruptionObservedAt = deps.now?.() ?? Date.now();
+    if (properties?.reason === "shutdown" && sessionId && typeof eventId === "string" && eventId.startsWith("evt_") && eventId.length > 4) {
+      const threadId = sessionToThread.get(sessionId);
+      const current = threadId ? liveTurns.get(threadId) : undefined;
+      if (expiredTerminalEvents.get(sessionId)?.has(eventId) ||
+          (current?.sessionId === sessionId && current.pollUserMessageId && properties.staleBeforeInputId === current.pollUserMessageId)) return;
+    }
+    // A shutdown may be current even while its event is checked for staleness.
+    // Withhold session-wide Stop during that asynchronous check.
+    const recoveringThread = sessionId ? sessionToThread.get(sessionId) : undefined;
+    const recoveringLive = recoveringThread ? liveTurns.get(recoveringThread) : undefined;
+    const previousStopEvidence = recoveringLive?.stopRecoveryEvidence;
+    const previousStopUncertain = recoveringLive?.stopOwnershipUncertain;
+    let interruptionRevision: number | undefined;
+    if (recoveringLive && recoveringLive.sessionId === sessionId) {
+      recoveringLive.stopEvidenceRevision = (recoveringLive.stopEvidenceRevision ?? 0) + 1;
+      interruptionRevision = recoveringLive.stopEvidenceRevision;
+      recoveringLive.stopRecoveryEvidence = undefined;
+      recoveringLive.stopOwnershipUncertain = true;
+    }
+    if (properties?.reason === "shutdown" && sessionId && typeof eventId === "string" && eventId.startsWith("evt_") && eventId.length > 4) {
+      const threadId = sessionToThread.get(sessionId);
+      const live = threadId ? liveTurns.get(threadId) : undefined;
+      const active = client;
+      const inputId = live?.pollUserMessageId;
+      if (live && sessionId === live.sessionId && inputId && active?.sessionLog && !expiredRecoverySessions.has(sessionId)) {
+        const epoch = connectionEpoch;
+        let stale = false;
+        let lookupTimer: ReturnType<typeof setTimeout> | undefined;
+        try {
+          // A slow or unavailable log must not postpone the configured loss
+          // deadline. At expiry, unproven ownership follows the usual policy.
+          const since = live.recoverySince ?? interruptionObservedAt!;
+          const startedAt = Date.now();
+          const log = await Promise.race([
+            active.sessionLog(sessionId),
+            new Promise<undefined>(resolve => {
+              const check = () => {
+                const configured = deps.getRecoveryTimeoutSeconds ? deps.getRecoveryTimeoutSeconds() : readRecoveryTimeout(dataDir);
+                const remaining = configured === null ? Infinity :
+                  configured * 1000 - Math.max(0, (deps.now?.() ?? Date.now()) - since);
+                const lookupRemaining = OPENCODE_SETUP_MS - (Date.now() - startedAt);
+                if (remaining <= 0 || lookupRemaining <= 0) return resolve(undefined);
+                lookupTimer = setTimeout(check, Math.min(100, remaining, lookupRemaining));
+              };
+              // Let an already available log establish staleness even at zero.
+              lookupTimer = setTimeout(check, 0);
+            }),
+          ]);
+          if (log?.retained) {
+            const matching = log.events.map((item, index) => ({ item, index })).filter(({ item }) => item.id === eventId);
+            const delivered = log.events.map((item, index) => ({ item, index })).filter(({ item }) =>
+              item.type === "session.inbox.delivered" && item.data?.inboxID === inputId);
+            const match = matching[0];
+            stale = matching.length === 1 && delivered.length === 1 && match!.index < delivered[0]!.index &&
+              match!.item.type === "session.execution.interrupted" && match!.item.data?.reason === "shutdown" &&
+              (match!.item.data?.sessionID === undefined || match!.item.data.sessionID === sessionId) &&
+              (delivered[0]!.item.data?.sessionID === undefined || delivered[0]!.item.data?.sessionID === sessionId);
+          }
+        } catch { /* Missing evidence does not rule out a current shutdown. */ }
+        finally { if (lookupTimer) clearTimeout(lookupTimer); }
+        // The asynchronous lookup must not apply an old event to a replacement turn.
+        if (client !== active || connectionEpoch !== epoch || liveTurns.get(threadId!) !== live ||
+            live.pollUserMessageId !== inputId || live.stopping || live.parentBoundaryEmitted) return;
+        if (stale) {
+          if (live === recoveringLive && live.stopEvidenceRevision === interruptionRevision) {
+            live.stopRecoveryEvidence = previousStopEvidence;
+            live.stopOwnershipUncertain = previousStopUncertain;
+          }
+          return;
+        }
+      }
+    }
+  }
+  if (event.type === "session.recovery.interrupted") {
+    const interruptedSession = eventSessionId(event);
+    if (interruptedSession) for (const turn of liveTurns.values()) turn.stopEligibleChildIds.delete(interruptedSession);
+    if (interruptedSession && backgroundChildren.has(interruptedSession)) {
+      recoveringChildren.add(interruptedSession);
+      pendingChildTerminals.delete(interruptedSession);
+    }
+  }
+  if (event.type === "session.idle" || event.type === "session.status") {
+    const idleSession = eventSessionId(event);
+    const threadId = idleSession ? sessionToThread.get(idleSession) : undefined;
+    const live = threadId ? liveTurns.get(threadId) : undefined;
+    const idle = event.type === "session.idle" || readSessionStatus(event.properties).kind === "idle";
+    if (idle && live && live.sessionId === idleSession) {
+      live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+      live.stopRecoveryEvidence = undefined;
+      live.stopOwnershipUncertain = true;
+    }
+    if (idle && live && (recoveryTimeout.isPending(live) || (live.bindOnly && live.recovering))) return;
   }
   const sessionId = eventSessionId(event);
   if (!sessionId) {
@@ -1680,7 +3155,9 @@ async function onOpenCodeEvent(event: {
           ? (event.properties as { error?: unknown }).error
           : undefined;
       const described = describeSessionError(error);
-      for (const threadId of [...liveTurns.keys()]) {
+      for (const [threadId, live] of liveTurns) {
+        if (live.recovering || live.stopping || live.ambiguousInitialPrompt || live.handoffBlocked || live.steerWrites ||
+            [...pendingQuestion.values(), ...pendingPermission.values()].some((p) => p.threadId === threadId && (p.status === "pending" || p.response))) continue;
         closeLiveTurn(threadId, described.status, described.message);
       }
       return;
@@ -1694,11 +3171,29 @@ async function onOpenCodeEvent(event: {
     }
     return;
   }
+  if (event.type === "session.recovery.terminal") {
+    for (const turn of liveTurns.values()) turn.stopEligibleChildIds.delete(sessionId);
+  }
+  if (expiredRecoverySessions.has(sessionId)) return;
   const resolved = resolveLiveTurn(sessionId, event.properties);
   const threadId = resolved?.threadId ?? sessionToThread.get(sessionId);
   const live = resolved?.live ?? (threadId ? liveTurns.get(threadId) : undefined);
   const childId = resolved?.childId;
 
+  if ((childId || backgroundChildren.has(sessionId)) && event.type === "session.recovery.interrupted") {
+    recoveringChildren.add(sessionId);
+    pendingChildTerminals.delete(sessionId);
+    return;
+  }
+  if (recoveringChildren.has(sessionId) &&
+      (event.type === "session.idle" || event.type === "session.error" ||
+        (event.type === "session.status" && readSessionStatus(event.properties).kind === "idle"))) return;
+
+  if (live?.restoringPlugin && live.promptIssued && client &&
+      (isQuestionAskEvent(event.type) || isPermissionAskEvent(event.type))) {
+    await reconcileActiveSession(live.sessionId);
+    return;
+  }
   if (isQuestionAskEvent(event.type)) {
     await handleQuestionAsked(event.properties, sessionId);
     return;
@@ -1717,6 +3212,10 @@ async function onOpenCodeEvent(event: {
   // child events still close the row.
   if (!resolved && backgroundChildren.has(sessionId)) {
     refreshBackgroundChild(sessionId, event.type);
+    if (event.type === "session.recovery.terminal" && client) {
+      await settleObservedChild(sessionId, event.properties, client);
+      return;
+    }
     if (event.type === "session.idle") {
       closeBackgroundChild(sessionId, "completed");
       return;
@@ -1766,12 +3265,18 @@ async function onOpenCodeEvent(event: {
 
   if (event.type === "session.created") {
     const parentId = eventParentId(event.properties);
+    if (parentId && expiredRecoverySessions.has(parentId)) return;
     const parentThreadId = parentId ? sessionToThread.get(parentId) : undefined;
     // Any child of a BB-bound session is a helper, whether or not the parent's
     // turn is still live (background helpers outlive it). Same rule as
     // OpenChamber and the OpenCode app: parentID decides, not timing.
     if (parentId && parentThreadId) {
-      liveTurns.get(parentThreadId)?.liveChildIds.add(sessionId);
+      const parent = liveTurns.get(parentThreadId);
+      parent?.liveChildIds.add(sessionId);
+      if (parent?.promptAccepted && !parent.recovering && !parent.recoveryUncertain && !reconnectNeeded) {
+        parent.stopEligibleChildIds.add(sessionId);
+        persistLiveRecovery(parent);
+      }
       noteLiveTaskChild({
         parentThreadId,
         parentSessionId: parentId,
@@ -1815,10 +3320,109 @@ async function onOpenCodeEvent(event: {
     return;
   }
 
+  if (event.type === "session.recovery.interrupted" && sessionId === live.sessionId) {
+    beginTurnRecovery(live);
+    const properties = event.properties as { reason?: unknown; eventId?: unknown } | undefined;
+    if (properties?.reason !== "shutdown") {
+      live.unknownInterruption = true;
+      live.interruptionReason = undefined;
+    }
+    if (!live.stopping) {
+      live.recoverySince ??= interruptionObservedAt ?? deps.now?.() ?? Date.now();
+    }
+    if (properties?.reason !== "shutdown" && typeof properties?.eventId === "string" && properties.eventId.startsWith("evt_")) {
+      live.terminalEventId = properties.eventId;
+    }
+    if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+    if (!live.stopping) {
+      recoveryTimeout.lost(live, live.recoverySince);
+      if (liveTurns.get(threadId) !== live) return;
+    }
+    debugLog("turn-recovery reason=interrupted decision=reconcile");
+    if (client && !live.compacting) await reconcileActiveSession(sessionId);
+    return;
+  }
+  if (event.type === "session.recovery.attempt" && sessionId === live.sessionId && live.recovering) {
+    live.recoveryAttempt = true;
+    live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+    live.stopRecoveryEvidence = undefined;
+    live.stopOwnershipUncertain = true;
+    return;
+  }
+  if (event.type === "session.error" && sessionId === live.sessionId) {
+    live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+    live.stopRecoveryEvidence = undefined;
+    live.stopOwnershipUncertain = true;
+  }
+  if (event.type === "session.recovery.terminal" && sessionId === live.sessionId) {
+    live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+    live.stopRecoveryEvidence = undefined;
+    live.stopOwnershipUncertain = true;
+    if ((event.properties as { compactTerminal?: boolean } | undefined)?.compactTerminal) return;
+    const properties = event.properties as { eventId?: unknown; outcome?: unknown; reason?: unknown } | undefined;
+    const eventId = properties?.eventId;
+    if (typeof eventId === "string" && expiredTerminalEvents.get(sessionId)?.has(eventId)) return;
+    // An uncorrelated or stale terminal event cannot erase prior uncertainty.
+    // A recognized later terminal may still be proven from the retained log.
+    if (live.unknownInterruption) {
+      if (!client) return;
+      await syncPendingPermissions(sessionId);
+      await syncPendingQuestions(sessionId);
+      await syncLiveTurnParts(sessionId);
+      return;
+    }
+    const alreadyRecovering = live.recovering;
+    beginTurnRecovery(live);
+    if (!alreadyRecovering && live.recoveryTimer) {
+      clearTimeout(live.recoveryTimer);
+      live.recoveryTimer = undefined;
+      live.recoveryUncertain = false;
+    }
+    const reason = properties?.outcome === "interrupted" ? interruptionReason(properties.reason) : undefined;
+    if (properties?.outcome === "interrupted" && !reason) return;
+    live.terminalEventId = typeof eventId === "string" && eventId.startsWith("evt_") ? eventId : undefined;
+    live.unknownInterruption = false;
+    live.interruptionReason = reason;
+    if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+    if (!live.promptIssued || live.bindOnly) {
+      if (client) await settleObservedChild(sessionId, event.properties, client);
+      return;
+    }
+    if (client && !live.compacting) {
+      await syncPendingPermissions(sessionId);
+      await syncPendingQuestions(sessionId);
+      await syncLiveTurnParts(sessionId);
+    }
+    return;
+  }
+
+  // ID-less idle/error may belong to a verified expired task. Idle can still
+  // trigger a read of the successor's correlated durable projection.
+  if (sessionId === live.sessionId && expiredTerminalEvents.get(sessionId)?.size) {
+    const idle = event.type === "session.idle" ||
+      (event.type === "session.status" && readSessionStatus(event.properties).kind === "idle");
+    if (idle && client) {
+      beginTurnRecovery(live);
+      await syncPendingPermissions(sessionId);
+      await syncPendingQuestions(sessionId);
+      await syncLiveTurnParts(sessionId);
+    }
+    if (idle || event.type === "session.error") return;
+  }
+
+  // An ID-less command or setup interrupted by a bridge restart cannot be
+  // correlated to subsequent session activity. Keep it guarded rather than
+  // projecting another client's output as the original request.
+  if (live.restoringPlugin && live.promptIssued && !live.pollUserMessageId) return;
+
   if (childId || sessionId !== live.sessionId) {
     const id = childId ?? sessionId;
     const parentId = eventParentId(event.properties);
     if (parentId === live.sessionId) live.liveChildIds.add(id);
+    if (event.type === "session.recovery.terminal" && client) {
+      if (await settleObservedChild(id, event.properties, client)) live.liveChildIds.delete(id);
+      return;
+    }
     const childPrompt = userPromptFromEvent(event);
     if (childPrompt) {
       noteLiveTaskChild({
@@ -1849,6 +3453,8 @@ async function onOpenCodeEvent(event: {
       }
       if (childStatus.kind === "idle" || event.type === "session.idle") {
         live.liveChildIds.delete(id);
+        live.stopEligibleChildIds.delete(id);
+        if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
         noteLiveTaskChild({
           parentThreadId: live.threadId,
           parentSessionId: live.sessionId,
@@ -1910,6 +3516,11 @@ async function onOpenCodeEvent(event: {
       info && typeof info === "object" ? (info as { id?: unknown; role?: unknown }) : undefined;
     if (record?.role === "user" && typeof record.id === "string") {
       live.userMessageIds.add(record.id);
+      if (record.id !== live.pollUserMessageId) {
+        live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+        live.stopRecoveryEvidence = undefined;
+        live.stopOwnershipUncertain = true;
+      }
     }
     const usage = usageDeltasFromMessages(
       [{ info }],
@@ -1921,6 +3532,48 @@ async function onOpenCodeEvent(event: {
   }
 
   if (event.type.startsWith("session.next.")) {
+    if (live.restoringPlugin || live.restoredOutput?.length) return;
+    if (event.type === "session.next.text.started") {
+      const properties = event.properties as { textID?: unknown } | undefined;
+      if (typeof properties?.textID === "string") {
+        const id = properties.textID;
+        (live.streamTextStarted ??= new Set()).add(id);
+        const channel = live.mapState.textChannelByPart.get(id);
+        const snapshot = channel ? live.mapState.emittedText.get(channel) : undefined;
+        if (snapshot && live.historyTextCandidates?.has(id) && !live.streamTextSeen?.has(id)) {
+          (live.historyTextAhead ??= new Map()).set(id, { snapshot, received: "" });
+        }
+      }
+      return;
+    } else if (event.type === "session.next.text.delta") {
+      const properties = event.properties as { textID?: unknown; delta?: unknown } | undefined;
+      if (typeof properties?.textID === "string" && typeof properties.delta === "string") {
+        const id = properties.textID;
+        (live.streamTextSeen ??= new Set()).add(id);
+        live.historyTextCandidates?.delete(id);
+        live.streamTextStarted?.delete(id);
+        const ahead = live.historyTextAhead?.get(id);
+        if (ahead) {
+          const next = ahead.received + properties.delta;
+          if (ahead.snapshot.startsWith(next)) {
+            ahead.received = next;
+            if (next.length === ahead.snapshot.length) live.historyTextAhead?.delete(id);
+            return;
+          }
+          live.historyTextAhead?.delete(id);
+          if (next.startsWith(ahead.snapshot)) {
+            event = { ...event, properties: { ...properties, delta: next.slice(ahead.snapshot.length) } };
+          }
+        }
+      }
+    } else if (event.type === "session.next.text.ended") {
+      const properties = event.properties as { textID?: unknown } | undefined;
+      if (typeof properties?.textID === "string") {
+        live.historyTextAhead?.delete(properties.textID);
+        live.historyTextCandidates?.delete(properties.textID);
+        live.streamTextStarted?.delete(properties.textID);
+      }
+    }
     const nextDeltas = mapSessionNextEvent({
       type: event.type,
       properties: event.properties,
@@ -1935,9 +3588,7 @@ async function onOpenCodeEvent(event: {
       typeof properties?.textID === "string" ? properties.textID : undefined;
     if (textId) {
       debugLog(
-        `sse ${event.type} textID=${textId} text=${JSON.stringify(
-          String((properties as { text?: unknown }).text ?? "").slice(0, 24),
-        )}`,
+        `sse ${event.type} text_length=${String((properties as { text?: unknown }).text ?? "").length}`,
       );
     }
     if (textId && event.type === "session.next.text.delta") {
@@ -1957,11 +3608,13 @@ async function onOpenCodeEvent(event: {
         live.mapState.closedTextChannels.add(channel);
       }
     }
+    if (textId && (live.promptIssued || live.bindOnly)) persistLiveRecovery(live);
     if (nextDeltas.length > 0) emitDeltas(threadId, nextDeltas);
     return;
   }
 
   if (event.type === "message.part.delta" || event.type === "message.part.updated") {
+    if (live.restoringPlugin || live.restoredOutput?.length) return;
     const record =
       event.properties && typeof event.properties === "object"
         ? (event.properties as {
@@ -1985,24 +3638,21 @@ async function onOpenCodeEvent(event: {
       }
       if (isUserMessageText(live, part)) return;
       rememberTaskChild(live, part as { id?: string; tool?: string; callID?: string; state?: { sessionID?: unknown; sessionId?: unknown; input?: Record<string, unknown>; metadata?: Record<string, unknown> } });
-      emitDeltas(
-        threadId,
-        mapPartDelta({
+      const partDeltas = mapPartDelta({
           state: live.mapState,
           part,
           sessionId,
           delta,
-        }),
-      );
+        });
+      if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
+      emitDeltas(threadId, partDeltas);
       if (toolPartWasRejected(part)) {
         forgetPendingPermissions(threadId);
       }
       const typed = part as { id?: string; type?: string; text?: string };
       if ((typed.type === "text" || typed.type === "text-delta") && typed.id) {
         debugLog(
-          `part ${event.type} id=${typed.id} text=${JSON.stringify(
-            String(typed.text ?? "").slice(0, 24),
-          )}`,
+          `part ${event.type} text_length=${String(typed.text ?? "").length}`,
         );
         const channel = resolveAgentTextChannel(
           live.mapState,
@@ -2027,6 +3677,15 @@ async function onOpenCodeEvent(event: {
 
   if (event.type === "session.idle" || event.type === "session.status") {
     if ((event.properties as { compactTerminal?: boolean } | undefined)?.compactTerminal) return;
+    if (live.recovering && (event.type === "session.idle" || readSessionStatus(event.properties).kind === "idle")) {
+      return;
+    }
+    if (sessionId === live.sessionId && live.ambiguousInitialPrompt &&
+        (event.type === "session.idle" || readSessionStatus(event.properties).kind === "idle")) {
+      live.idleSeen = true;
+      if (client) await syncLiveTurnParts(sessionId);
+      return;
+    }
     if (sessionId === live.sessionId && event.type === "session.idle" && live.handoffBlocked && live.ambiguousPrompt && client) {
       try {
         const messages = await readSessionMessages(client, sessionId, "queued-reconcile", RECONCILE_HISTORY_LIMIT);
@@ -2056,10 +3715,38 @@ async function onOpenCodeEvent(event: {
     }
     if (status.kind === "busy") {
       debugLog(`status busy ses=${sessionId}`);
+      if (live.recovering && live.recoveryAttempt && !live.recoveryNotified && client) {
+        const active = client;
+        const epoch = connectionEpoch;
+        const inputId = live.pollUserMessageId;
+        const inputVersion = live.inputVersion;
+        const stopEvidenceRevision = live.stopEvidenceRevision;
+        try {
+          const history = await readRecoveryHistory(active, sessionId, "recovery-activity", inputId);
+          const inputIndex = history.findIndex(message => message.info.id === inputId && message.info.role === "user");
+          const noLaterBoundary = inputIndex >= 0 && !history.slice(inputIndex + 1).some(message =>
+            message.info.role === "user" || message.info.role === "idle");
+          const log = noLaterBoundary && active.sessionLog ? await active.sessionLog(sessionId).catch(() => undefined) : undefined;
+          const owned = inputId && noLaterBoundary && stopLogOwnsInput(log, inputId);
+          if (liveTurns.get(threadId) === live && connectionIsCurrent(active, epoch) &&
+              history.some(message => message.info.id === inputId) &&
+              lastUserBelongsToTurn(live, history) &&
+              await active.sessionIsRunning(sessionId, boundDirectory(sessionId)) &&
+              live.inputVersion === inputVersion && liveTurns.get(threadId) === live && connectionIsCurrent(active, epoch)) {
+            confirmRecovery(live, "resumed", owned && live.stopEvidenceRevision === stopEvidenceRevision
+              ? { active, epoch, inputId } : undefined);
+          }
+        } catch { /* Activity cannot be correlated yet. */ }
+      }
       return;
     }
     const idle = event.type === "session.idle" || status.kind === "idle";
     if (!idle) return;
+    if (sessionId === live.sessionId) live.idleSeen = true;
+    if (sessionId === live.sessionId && live.slashCommand && !live.slashCommand.accepted) {
+      if (client) await syncLiveTurnParts(sessionId);
+      return;
+    }
     if (sessionId === live.sessionId && live.steerRestart) {
       rememberSteerTerminal(live, { kind: "idle" });
       if (live.steerRestart.phase !== "running" || live.stopping) {
@@ -2068,6 +3755,7 @@ async function onOpenCodeEvent(event: {
       if (client) await settleIssuedTurn(threadId, sessionId, client);
       return;
     }
+    if (sessionId === live.sessionId && live.steerWaitingForOpening) return;
     if (sessionId !== live.sessionId) {
       live.liveChildIds.delete(sessionId);
       closeBackgroundChild(sessionId, "completed");
@@ -2084,17 +3772,29 @@ async function onOpenCodeEvent(event: {
     }
     if (
       [...pendingPermission.values()].some(
-        (pending) => pending.threadId === threadId,
+        (pending) => pending.threadId === threadId && pending.status !== "settled",
       )
     ) {
       if (client) {
         let stillWaiting = false;
         try {
-          const asks = await client.listPendingPermissions(
+          const active = client;
+          const epoch = connectionEpoch;
+          const currentRequests = new Map([...pendingPermission].filter(([, pending]) => pending.threadId === threadId));
+          const asks = await active.listPendingPermissions(
             sessionId,
             boundDirectory(sessionId),
           );
-          stillWaiting = asks.length > 0;
+          const waitingIds = outstandingRequestIds(asks, sessionId);
+          stillWaiting = client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+            waitingIds === undefined || [...currentRequests.values()].some((pending) =>
+              pending.sessionId !== sessionId || Boolean(pending.response) || waitingIds.has(pending.requestId),
+            );
+          if (!stillWaiting) {
+            for (const [id, pending] of currentRequests) {
+              if (pendingPermission.get(id) === pending && !pending.response) pendingPermission.delete(id);
+            }
+          }
         } catch {
           stillWaiting = true;
         }
@@ -2102,7 +3802,6 @@ async function onOpenCodeEvent(event: {
           debugLog(`idle wait card ses=${sessionId}`);
           return;
         }
-        forgetPendingPermissions(threadId);
         await settleIssuedTurn(threadId, sessionId, client);
         return;
       }
@@ -2113,17 +3812,8 @@ async function onOpenCodeEvent(event: {
       await settleIssuedTurn(threadId, sessionId, client);
       return;
     }
-    if (!live.parentBoundaryEmitted) {
-      live.parentBoundaryEmitted = true;
-      emitDeltas(threadId, closePendingAgentText(live));
-      emitDeltas(threadId, [completedTurnBoundary()]);
-      dropLiveTurn(threadId);
-      if (live.mapState.unknownTally.size > 0) {
-        unknownLogLines.push(
-          `unknown-events session=${sessionId} ${formatUnknownTally(live.mapState)}`,
-        );
-      }
-    }
+    // An idle event without a live client cannot be reconciled against history.
+    // Preserve it until connectivity and the session snapshot are restored.
     return;
   }
 
@@ -2143,10 +3833,30 @@ async function onOpenCodeEvent(event: {
           status: described.status,
           message: described.message,
         });
-        if (live.steerRestart.phase !== "running" || live.stopping) {
-          return;
-        }
+        if (live.steerRestart.phase !== "running" || live.stopping) return;
         if (client) await settleIssuedTurn(threadId, sessionId, client);
+        return;
+      }
+      if (live.recovering || live.stopping || live.ambiguousInitialPrompt || live.handoffBlocked || live.steerWrites ||
+          live.steerWritesInFlight || live.uncertainNativeSteer || live.pendingNativeSteers?.length || live.dispatchingNativeSteers ||
+          [...pendingQuestion.values(), ...pendingPermission.values()].some((p) => p.threadId === threadId && (p.status === "pending" || p.response))) {
+        if ((live.steerWrites || live.steerWritesInFlight || live.uncertainNativeSteer || live.pendingNativeSteers?.length) && !live.recovering) beginTurnRecovery(live);
+        if (client && !live.stopping) await reconcileActiveSession(sessionId);
+        return;
+      }
+      // Session errors have no execution identity. Confirm the session is not
+      // still active before treating one as terminal.
+      const inputVersion = live.inputVersion;
+      if (client) {
+        const active = client;
+        const epoch = connectionEpoch;
+        try {
+          if (await active.sessionIsRunning(sessionId, boundDirectory(sessionId))) return;
+        } catch { return; }
+        if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== live || live.stopping ||
+            live.recovering || live.inputVersion !== inputVersion || live.steerWrites || live.steerWritesInFlight ||
+            live.uncertainNativeSteer || live.pendingNativeSteers?.length || live.dispatchingNativeSteers) return;
+      } else {
         return;
       }
       closeLiveTurn(threadId, described.status, described.message);
@@ -2155,6 +3865,77 @@ async function onOpenCodeEvent(event: {
   }
 
   tallyUnknown(live.mapState, event.type);
+}
+
+/** Observed child terminals still require the matching durable projection. */
+async function settleObservedChild(sessionId: string, properties: unknown, active: OpenCodeClient): Promise<boolean> {
+  const record = properties as { eventId?: unknown; outcome?: unknown; error?: unknown } | undefined;
+  if (typeof record?.eventId !== "string" || !record.eventId.startsWith("evt_")) return false;
+  pendingChildTerminals.set(sessionId, properties);
+  const expected = record.eventId.replace(/^evt_/, "msg_");
+  const epoch = connectionEpoch;
+  let claimed = false;
+  try {
+    const observedThread = sessionToThread.get(sessionId);
+    const observed = observedThread ? liveTurns.get(observedThread) : undefined;
+    if (observed?.bindOnly && observed.recovering) {
+      await syncPendingPermissions(sessionId);
+      await syncPendingQuestions(sessionId);
+      if (!observed.recoveryPermissionsKnown || !observed.recoveryQuestionsKnown || observed.restoredAmbiguousWrite || observed.restoredPermissionUncertain || observed.restoredQuestionUncertain ||
+          [...pendingQuestion.values(), ...pendingPermission.values()].some(p => p.threadId === observedThread && (p.status === "pending" || p.response)) ||
+          await active.sessionIsRunning(sessionId, boundDirectory(sessionId))) return false;
+      const inbox = await active.sessionInbox?.(sessionId);
+      if (!Array.isArray(inbox) || inbox.length) return false;
+      if (observed.pollUserMessageId && active.sessionLog) {
+        const log = await active.sessionLog(sessionId);
+        const delivered = deliveryIndex(log, observed.pollUserMessageId);
+        if (log.retained && (log.events.at(-1)?.id !== record.eventId || delivered < 0 ||
+            hasLaterInput(log, delivered, observed.pollUserMessageId))) return false;
+      }
+    }
+    const history = await readRecoveryHistory(active, sessionId, "child-terminal", observed?.pollUserMessageId);
+    if (client !== active || connectionEpoch !== epoch || reconnectNeeded) return false;
+    const marker = history.find((message) => message.info.id === expected && message.info.role === "idle");
+    if (!marker || marker.info.outcome !== record.outcome) return false;
+    if (recoveringChildren.has(sessionId) && active.sessionLog) {
+      const log = await active.sessionLog(sessionId);
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+          (log.retained && log.events.at(-1)?.id !== record.eventId)) return false;
+    }
+    const failed = marker.info.outcome === "failed";
+    const owner = sessionToThread.get(sessionId);
+    const boundTurn = owner ? liveTurns.get(owner) : undefined;
+    if (boundTurn?.bindOnly && boundTurn.recovering &&
+        (boundTurn.restoredAmbiguousWrite || !restoreLiveOutput(boundTurn, history))) return false;
+    if (pendingChildTerminals.get(sessionId) !== properties) return false;
+    pendingChildTerminals.delete(sessionId);
+    claimed = true;
+    if (boundTurn && (!boundTurn.promptIssued || boundTurn.bindOnly)) {
+      // Reconcile output before the terminal boundary; the terminal event may
+      // arrive before the polling pass, especially after a bridge restart.
+      await syncLiveTurnParts(sessionId);
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(owner!) !== boundTurn) {
+        if (client === active && liveTurns.get(owner!) === boundTurn && !pendingChildTerminals.has(sessionId)) pendingChildTerminals.set(sessionId, properties);
+        return false;
+      }
+      if (failed || marker.info.outcome === "interrupted") {
+        closeLiveTurn(owner!, failed ? "failed" : "interrupted", failed ? describeSessionError(marker.info.error ?? record.error).message : undefined);
+      } else if (boundTurn.bindOnly) {
+        completeBindOnlyTurn(owner!, history);
+      } else {
+        await settleIssuedTurn(owner!, sessionId, active);
+      }
+    }
+    recoveringChildren.delete(sessionId);
+    closeBackgroundChild(sessionId, failed ? "failed" : "completed", failed ? describeSessionError(marker.info.error ?? record.error).message : undefined);
+    const resolved = resolveLiveTurn(sessionId, properties);
+    resolved?.live.liveChildIds.delete(sessionId);
+    resolved?.live.stopEligibleChildIds.delete(sessionId);
+    return true;
+  } catch {
+    if (claimed && !pendingChildTerminals.has(sessionId)) pendingChildTerminals.set(sessionId, properties);
+    return false;
+  }
 }
 
 function eventParentId(properties: unknown): string | undefined {
@@ -2212,7 +3993,9 @@ function rememberTaskChild(
   const childId = taskChildSessionId(part);
   const parentItemId = part.callID ?? part.id;
   if (!childId || !parentItemId) return undefined;
+  const newlyObserved = !live.liveChildIds.has(childId);
   live.liveChildIds.add(childId);
+  if (newlyObserved && (live.promptIssued || live.bindOnly)) persistLiveRecovery(live);
   const background = part.state?.metadata?.background === true;
   if (background) {
     // A background delegation outlives its spawning turn; the parent turn may
@@ -2332,7 +4115,141 @@ function sessionTitle(properties: unknown): string | undefined {
 
 function forgetPendingPermissions(threadId: string): void {
   for (const [key, pending] of pendingPermission) {
-    if (pending.threadId === threadId) pendingPermission.delete(key);
+    if (pending.threadId === threadId && !pending.response) pendingPermission.delete(key);
+  }
+}
+
+/** A malformed or cross-session snapshot is never evidence of absence. */
+function outstandingRequestIds(asks: unknown, sessionId: string): Set<string> | undefined {
+  if (!Array.isArray(asks)) return undefined;
+  const ids = new Set<string>();
+  for (const ask of asks) {
+    const raw = unwrapPermissionAsk(ask);
+    if (!raw || typeof raw !== "object") return undefined;
+    const record = raw as { id?: unknown; sessionID?: unknown };
+    if (typeof record.id !== "string" || !record.id ||
+        (record.sessionID !== undefined && record.sessionID !== sessionId)) return undefined;
+    ids.add(record.id);
+  }
+  return ids;
+}
+
+function queueResponse(id: string, pending: PendingInteraction, response: PendingResponse): void {
+  pending.response = response;
+  if (client && !reconnectNeeded && !reconnectPromise) {
+    void deliverPendingResponse(id, pending, client);
+  } else {
+    scheduleReconnect();
+  }
+}
+
+function updateResponseRecoveryGuard(threadId: string): boolean {
+  const live = liveTurns.get(threadId);
+  if (!live) return true;
+  for (const id of live.restoredInteractions ?? []) {
+    const pending = pendingQuestion.get(id) ?? pendingPermission.get(id);
+    if (pending && pending.status === "settled" && !pending.response) live.restoredInteractions?.delete(id);
+  }
+  live.responseWriteUncertain = [...pendingQuestion.values(), ...pendingPermission.values()].some(p =>
+    p.threadId === threadId && ["sending", "uncertain", "checking"].includes(p.response?.state ?? ""));
+  return (!live.promptIssued && !live.bindOnly) || persistLiveRecovery(live);
+}
+
+/** Deliver one saved interaction, serializing checks and writes for its ID. */
+async function deliverPendingResponse(
+  id: string,
+  pending: PendingInteraction,
+  active: OpenCodeClient,
+): Promise<void> {
+  const response = pending.response;
+  if (!response || response.state === "checking" || response.state === "sending") return;
+  const epoch = connectionEpoch;
+  const connected = () => client === active && epoch === connectionEpoch && !reconnectNeeded;
+  const stillPending = () =>
+    (pendingQuestion.get(id) === pending || pendingPermission.get(id) === pending) &&
+    pending.response === response;
+  if (!connected() || !stillPending()) return;
+
+  try {
+    if (response.state === "uncertain") {
+      response.state = "checking";
+      const asks = response.kind === "permission"
+        ? await active.listPendingPermissions(pending.sessionId, boundDirectory(pending.sessionId))
+        : await active.listPendingQuestions(pending.sessionId, boundDirectory(pending.sessionId));
+      if (!stillPending()) return;
+      if (!connected()) {
+        response.state = "uncertain";
+        if (client && !reconnectNeeded && !reconnectPromise) {
+          void deliverPendingResponse(id, pending, client);
+        }
+        return;
+      }
+      if (pending.status === "settled") {
+        delete pending.response;
+        updateResponseRecoveryGuard(pending.threadId);
+        if (!reconnectPromise && liveTurns.get(pending.threadId)?.idleSeen) {
+          void reconcileActiveSession(pending.sessionId);
+        }
+        return;
+      }
+      const waiting = outstandingRequestIds(asks, pending.sessionId);
+      if (!waiting) throw new Error("Invalid pending interaction snapshot");
+      if (!waiting.has(pending.requestId)) {
+        pending.status = "settled";
+        delete pending.response;
+        updateResponseRecoveryGuard(pending.threadId);
+        if (!reconnectPromise && liveTurns.get(pending.threadId)?.idleSeen) {
+          void reconcileActiveSession(pending.sessionId);
+        }
+        return;
+      }
+      response.state = "queued";
+    }
+    if (!connected() || !stillPending()) return;
+    response.state = "sending";
+    if (!updateResponseRecoveryGuard(pending.threadId)) {
+      response.state = "queued";
+      emitDeltas(pending.threadId, [{ kind: "provider.warning", category: "general", summary: "Could not save interaction state",
+        details: "The response was not sent. Check the OpenCode session before retrying.", vouchedTurn: true }]);
+      return;
+    }
+    const request = {
+      requestID: pending.requestId,
+      sessionID: pending.sessionId,
+      directory: boundDirectory(pending.sessionId),
+    };
+    if (response.kind === "permission") {
+      await active.replyPermission({ ...request, reply: response.reply });
+    } else {
+      await active.replyQuestion({ ...request, answers: response.answers });
+    }
+    if (!stillPending()) return;
+    pending.status = "settled";
+    delete pending.response;
+    updateResponseRecoveryGuard(pending.threadId);
+  } catch {
+    if (!stillPending()) return;
+    if (pending.status === "settled") {
+      delete pending.response;
+      updateResponseRecoveryGuard(pending.threadId);
+      if (!reconnectPromise && liveTurns.get(pending.threadId)?.idleSeen) {
+        void reconcileActiveSession(pending.sessionId);
+      }
+      return;
+    }
+    // Neither a timeout nor a failed list proves whether the write arrived.
+    response.state = "uncertain";
+    if (connected()) await onStreamClosed();
+    else if (client && !reconnectNeeded && !reconnectPromise) {
+      void deliverPendingResponse(id, pending, client);
+    }
+  }
+  if (pending.status === "settled" && !pending.response && liveTurns.get(pending.threadId)?.settling) {
+    await Promise.resolve();
+  }
+  if (pending.status === "settled" && !pending.response && client && !reconnectNeeded &&
+      !reconnectPromise && liveTurns.get(pending.threadId)?.idleSeen) {
+    void reconcileActiveSession(pending.sessionId);
   }
 }
 
@@ -2405,7 +4322,10 @@ async function handleQuestionAsked(
   // Every BB bridge process sees the shared V2 event stream; a session this
   // bridge does not own belongs to another bridge, so leave its form alone.
   if (!threadId) return;
-  if (!live || !requestId || !payload || !client) {
+  if (expiredRecoverySessions.has(sessionId) || unconfirmedStops.has(sessionId)) return;
+  if (live && recoveryTimeout.isPending(live) && live.recoverySince !== undefined && reconnectNeeded) return;
+  if (!client) return;
+  if (!live || !requestId || !payload) {
     if (client && requestId) {
       await client
         .rejectQuestion({
@@ -2417,6 +4337,7 @@ async function handleQuestionAsked(
     }
     return;
   }
+  if (!reconnectNeeded && live.recoveryUncertain) confirmRecovery(live, "interaction");
   const existing = `oc-q-${requestId}`;
   if (pendingQuestion.has(existing)) return;
   pendingQuestion.set(existing, {
@@ -2426,6 +4347,8 @@ async function handleQuestionAsked(
     payload,
     status: "pending",
   });
+  if (live.restoredInteractions?.has(existing)) return;
+  if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
   deps.write({
     id: existing,
     method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
@@ -2482,45 +4405,7 @@ async function maybeCardQuestionFromPart(
 
 function forgetQuestions(threadId: string): void {
   for (const [key, pending] of pendingQuestion) {
-    if (pending.threadId === threadId) pendingQuestion.delete(key);
-  }
-}
-
-async function rejectPendingQuestions(threadId: string): Promise<void> {
-  const active = client;
-  for (const [key, pending] of [...pendingQuestion]) {
-    if (pending.threadId !== threadId) continue;
-    pendingQuestion.delete(key);
-    if (!active || pending.status === "settled") continue;
-    try {
-      await active.rejectQuestion({
-        requestID: pending.requestId,
-        sessionID: pending.sessionId,
-        directory: boundDirectory(pending.sessionId),
-      });
-    } catch {
-      /* fail closed */
-    }
-  }
-}
-
-async function rejectPendingPermissions(threadId: string): Promise<void> {
-  await rejectPendingQuestions(threadId);
-  const active = client;
-  for (const [key, pending] of [...pendingPermission]) {
-    if (pending.threadId !== threadId) continue;
-    pendingPermission.delete(key);
-    if (!active) continue;
-    try {
-      await active.replyPermission({
-        requestID: pending.requestId,
-        sessionID: pending.sessionId,
-        reply: "reject",
-        directory: boundDirectory(pending.sessionId),
-      });
-    } catch {
-      /* already settled */
-    }
+    if (pending.threadId === threadId && !pending.response) pendingQuestion.delete(key);
   }
 }
 
@@ -2533,6 +4418,8 @@ async function handlePermissionAsked(
   if (!active) return;
 
   const parentThread = sessionToThread.get(sessionId);
+  if (expiredRecoverySessions.has(sessionId) || unconfirmedStops.has(sessionId) ||
+      (parentThread && !liveTurns.has(parentThread) && expiredRecoverySessions.has(sessions.get(parentThread)?.sessionId ?? ""))) return;
   let parentSessionId: string | null = null;
   if (!parentThread) {
     try {
@@ -2545,6 +4432,7 @@ async function handlePermissionAsked(
   const parentThreadId = parentSessionId
     ? sessionToThread.get(parentSessionId) ?? null
     : null;
+  if (parentSessionId && unconfirmedStops.has(parentSessionId)) return;
   const parentLive = parentThreadId ? liveTurns.get(parentThreadId) : undefined;
   const attach = resolvePermissionAttach({
     askSessionId: sessionId,
@@ -2563,6 +4451,8 @@ async function handlePermissionAsked(
   }
 
   const live = liveTurns.get(targetThreadId);
+  if (expiredRecoverySessions.has(sessionId) || (parentSessionId && expiredRecoverySessions.has(parentSessionId))) return;
+  if (live && recoveryTimeout.isPending(live) && reconnectNeeded) return;
   const permissionMode =
     readLivePermissionMode(dataDir, targetThreadId) ??
     sessions.get(targetThreadId)?.permissionMode;
@@ -2581,6 +4471,7 @@ async function handlePermissionAsked(
     );
     return;
   }
+  if (live?.recoveryUncertain && !reconnectNeeded) confirmRecovery(live, "interaction");
   const blocked = sessions.get(targetThreadId)?.disallowedTools ?? [];
   const permissionName = (mapped.permission ?? "").toLowerCase();
   const toolName =
@@ -2636,7 +4527,10 @@ async function handlePermissionAsked(
     requestId: mapped.requestId,
     sessionId,
     threadId: targetThreadId,
+    status: "pending",
   });
+  if (live.restoredInteractions?.has(requestId)) return;
+  if (live.promptIssued || live.bindOnly) persistLiveRecovery(live);
   deps.write({
     id: requestId,
     method: BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest,
@@ -2769,6 +4663,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       protocolVersion: PROVIDER_BRIDGE_PROTOCOL_VERSION,
       capabilities: {
         sessionRestore: true,
+        skills: { configure: true },
         threadRename: true,
         fork: "checkpoint",
         approvalEnforcedBy: "provider",
@@ -2942,6 +4837,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       );
       return;
     }
+    syncRecoveryTimeoutOption(parsed.data.options);
     const startGuard = acquireStartGuard();
     if (!startGuard) {
       respondError(
@@ -2960,6 +4856,9 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
           typeof options.adoptSessionId === "string"
             ? options.adoptSessionId
             : undefined;
+        if (adoptId && unconfirmedStops.has(adoptId)) {
+          throw new Error("OpenCode stop is unconfirmed. Check the original session before retrying or continuing.");
+        }
         let sessionId = adoptId;
         if (!sessionId) {
           sessionId = await createOrReconcileSession(active, parsed.data.cwd);
@@ -2969,6 +4868,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
           sessionId,
           cwd: parsed.data.cwd,
           bindOnly: options.bindOnly === true,
+          bindSeedPending: options.bindOnly === true,
           permissionMode: permissionModeOf(parsed.data.options),
           ...sessionPolicy(parsed.data),
         };
@@ -3023,6 +4923,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       );
       return;
     }
+    syncRecoveryTimeoutOption(parsed.data.options);
     const startGuard = acquireStartGuard();
     if (!startGuard) {
       respondError(
@@ -3035,22 +4936,75 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
     void (async () => {
       let answered = false;
       try {
-        bindSession(parsed.data.threadId, {
+        const bound: BoundSession = {
           threadId: parsed.data.threadId,
           sessionId: parsed.data.providerThreadId,
           cwd: parsed.data.cwd,
+          verifyReattachedInput: true,
           permissionMode: permissionModeOf(parsed.data.options),
           ...sessionPolicy(parsed.data),
-        });
+        };
+        bindSession(parsed.data.threadId, bound);
+        const record = restoreRecoveryRecord(bound);
+        if (record?.retiredTerminals?.length) expiredTerminalEvents.set(bound.sessionId, new Set(record.retiredTerminals));
+        if (record?.state === "stopped") {
+          unconfirmedStops.set(bound.sessionId, { threadId: bound.threadId, inputId: record.inputId,
+            ambiguousWrite: Boolean(record.ambiguousWrite) });
+        } else if (record?.state === "expired") {
+          expiredRecoverySessions.add(bound.sessionId);
+          expiredRecoveryRecords.set(bound.sessionId, record);
+        } else if (record?.state === "active" && !liveTurns.has(bound.threadId)) {
+          attachObservedTurn(bound.threadId, bound.sessionId, false);
+          const live = liveTurns.get(bound.threadId)!;
+          live.promptIssued = record.observed !== true;
+          // A persisted active record cannot establish whether the old process
+          // stopped before or after beginning its remote write.
+          live.initialDispatchStarted = true;
+          live.promptAccepted = record.accepted === true;
+          live.bindOnly = record.observed === true;
+          live.clientRequestId = record.clientRequestId;
+          live.pollUserMessageId = record.inputId;
+          live.turnUserMessageId = record.inputId;
+          live.expectedBbTurnId = record.expectedBbTurnId;
+          live.restoredOutput = record.output;
+          live.restoredInteractions = new Set(record.interactions ?? []);
+          live.restoringPlugin = true;
+          live.restartAmbiguousWrite = record.ambiguousWrite === true;
+          live.restoredAmbiguousWrite = record.ambiguousWrite === true;
+          live.restoredChildrenUncertain = record.hasChildren === true;
+          live.restartSteers = new Map(record.steers?.map(({ inputId, clientRequestId, admitted }) => [inputId, { clientRequestId, admitted }]) ?? []);
+          live.restoredSteers = true;
+          live.admittedNativeSteers = new Set(record.steers?.filter(steer => steer.admitted).map(steer => steer.inputId));
+          live.recoverySince = record.since ?? (deps.now?.() ?? Date.now());
+          beginTurnRecovery(live);
+          live.unknownInterruption = record.interruption?.unknown;
+          live.terminalEventId = record.interruption?.eventId;
+          live.interruptionReason = record.interruption?.reason;
+          persistLiveRecovery(live);
+          recoveryTimeout.lost(live, live.recoverySince);
+        }
         respondResult(id, { providerThreadId: parsed.data.providerThreadId });
         answered = true;
+        if (bound.recoveryRecordInvalid) return;
+        const stopped = unconfirmedStops.get(parsed.data.providerThreadId);
+        if (stopped) {
+          stopped.threadId = parsed.data.threadId;
+          showUnconfirmedStop(parsed.data.threadId);
+          const active = await ensureClient();
+          if (client === active) await reconcileStoppedSession(bound.sessionId);
+          return;
+        }
+        if (expiredRecoverySessions.has(bound.sessionId)) return;
         const active = await ensureClient();
         try {
           await active.getSession(parsed.data.providerThreadId);
         } catch {
           /* BB already has this session id; lookup must not stall resume */
         }
-        if (await active.sessionIsRunning(parsed.data.providerThreadId)) {
+        if (record?.state === "active") {
+          await reconcileActiveSession(bound.sessionId);
+        } else if (await active.sessionIsRunning(parsed.data.providerThreadId) &&
+            !unconfirmedStops.has(parsed.data.providerThreadId)) {
           await joinRunningSession(
             parsed.data.threadId,
             parsed.data.providerThreadId,
@@ -3140,6 +5094,7 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       );
       return;
     }
+    syncRecoveryTimeoutOption(parsed.data.options);
     const startGuard = acquireStartGuard();
     if (!startGuard) {
       respondError(
@@ -3150,21 +5105,83 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       return;
     }
     void (async () => {
+      let claimedStart: BoundSession | undefined;
+      let answered = false;
       try {
         const bound = sessions.get(parsed.data.threadId);
         if (!bound) {
           respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Unknown thread");
           return;
         }
+        if (bound.verifyingTurnStart) {
+          respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "OpenCode is already verifying a turn start; keep this input queued.");
+          return;
+        }
+        const mustVerify = expiredRecoverySessions.has(bound.sessionId) || Boolean(bound.retryGuard || bound.verifyReattachedInput);
+        if (mustVerify) {
+          bound.verifyingTurnStart = true;
+          bound.cancelVerifyingStart = false;
+          claimedStart = bound;
+        }
+        if (expiredRecoverySessions.has(bound.sessionId)) {
+          // BB's retry scheduler marks its hidden continuation agent-only, but
+          // turn/start does not otherwise expose retry provenance. Never let a
+          // scheduled continuation clear an expiry or dispatch automatically.
+          if (parsed.data.input.some(item => item.visibility === "agent-only")) {
+            respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+              "Recovery timed out. Check the OpenCode session before sending another visible message; this retry cannot be distinguished from an automatic retry.");
+            return;
+          }
+          const active = await ensureClient();
+          if (!await verifyExpiredRecovery(active, bound)) {
+            respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+              "Recovery timed out; cannot verify the OpenCode task is finished and idle. Check its session before continuing.");
+            return;
+          }
+        }
+        if (unconfirmedStops.has(bound.sessionId)) {
+          respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+            "OpenCode stop is unconfirmed. Check the original session before retrying or continuing.");
+          return;
+        }
+        // A connected multi-request turn queues follow-ups for the next idle
+        // boundary. During recovery BB must retain ownership of future input.
+        const existingLive = liveTurns.get(parsed.data.threadId);
+        if (existingLive && !bound.bindSeedPending &&
+            (!(existingLive.promptAccepted || existingLive.slashCommand?.accepted) || existingLive.bindOnly ||
+             existingLive.stopping || existingLive.restoringPlugin || existingLive.parentBoundaryEmitted ||
+             existingLive.recovering || existingLive.recoveryUncertain || existingLive.recoveryAttempt ||
+             reconnectNeeded || recoveryTimeout.isPending(existingLive))) {
+          respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+            "The current OpenCode turn is still active; keep this input queued until it finishes.");
+          return;
+        }
+        if (bound.retryGuardUnknown || bound.retryGuard || bound.verifyReattachedInput) {
+          const guard = bound.retryGuard;
+          const ownershipError = await verifyInputOwnership(bound);
+          if (ownershipError || !inputOwnershipStillCurrent(bound, guard)) {
+            respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+              ownershipError ?? "OpenCode may have active or pending work. Check the session before retrying or continuing.");
+            return;
+          }
+          bound.verifyReattachedInput = false;
+        }
+        if (mustVerify) {
+          delete bound.verifyingTurnStart;
+          delete bound.cancelVerifyingStart;
+          claimedStart = undefined;
+        }
         bound.permissionMode = permissionModeOf(parsed.data.options);
         refreshSessionPolicy(bound, parsed.data);
         respondResult(id, {});
+        answered = true;
         // Only a fresh fork waits; an unconditional await would let a steer
         // that races turn/start run ahead of the first prompt.
         const forkHydration = forkHydrations.get(parsed.data.threadId);
         if (forkHydration) await forkHydration;
         // ponytail: bind-only input seeds BB display; the OpenCode turn already exists
-        if (bound.bindOnly) {
+        if (bound.bindSeedPending) {
+          bound.bindSeedPending = false;
           bound.bindOnly = false;
           if (parsed.data.clientRequestId) {
             emitDeltas(parsed.data.threadId, [
@@ -3184,11 +5201,14 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
           clientRequestId: parsed.data.clientRequestId,
         });
       } catch (error) {
-        failIssuedTurn(
-          parsed.data.threadId,
-          error instanceof Error ? error.message : String(error),
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        if (answered) failIssuedTurn(parsed.data.threadId, message);
+        else respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, message);
       } finally {
+        if (claimedStart) {
+          delete claimedStart.verifyingTurnStart;
+          delete claimedStart.cancelVerifyingStart;
+        }
         parkStartGuardOnLive(parsed.data.threadId, startGuard);
       }
     })();
@@ -3210,6 +5230,33 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Unknown thread");
       return;
     }
+    if (bound.recoveryRecordInvalid) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, "Cannot verify recovery ownership; check OpenCode before continuing.");
+      return;
+    }
+    if (expiredRecoverySessions.has(bound.sessionId)) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, "Recovery timed out; check OpenCode before continuing.");
+      return;
+    }
+    if (unconfirmedStops.has(bound.sessionId)) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, "OpenCode stop is unconfirmed; check the session before continuing.");
+      return;
+    }
+    const steerLive = liveTurns.get(parsed.data.threadId);
+    if (bound.verifyingTurnStart) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "OpenCode is already verifying a turn start; keep this input queued.");
+      return;
+    }
+    if (steerLive?.restoredAmbiguousWrite || retiredBbTurnIds.get(parsed.data.threadId)?.has(parsed.data.expectedTurnId) ||
+        (steerLive?.expectedBbTurnId && steerLive.expectedBbTurnId !== parsed.data.expectedTurnId)) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, "The requested turn is no longer active.");
+      return;
+    }
+    if (steerLive) steerLive.expectedBbTurnId ??= parsed.data.expectedTurnId;
+    if (steerLive?.promptIssued && !persistLiveRecovery(steerLive)) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "Cannot persist OpenCode recovery ownership; follow-up was not sent.");
+      return;
+    }
     const startGuard = liveTurns.get(parsed.data.threadId)?.startGuard
       ? undefined
       : acquireStartGuard();
@@ -3221,28 +5268,63 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       );
       return;
     }
-    bound.permissionMode = permissionModeOf(parsed.data.options);
-    refreshSessionPolicy(bound, parsed.data);
-    respondResult(id, {});
-    void runSteer({
-      threadId: parsed.data.threadId,
-      sessionId: bound.sessionId,
-      input: parsed.data.input,
-      options: parsed.data.options,
-      clientRequestId: parsed.data.clientRequestId,
-    })
-      .catch((error) => {
-        unknownLogLines.push(`steer-error ${String(error)}`);
-        emitDeltas(parsed.data.threadId, [
-          {
-            kind: "provider.warning",
-            category: "general",
-            summary: "Could not deliver follow-up",
-            details: error instanceof Error ? error.message : String(error),
-            vouchedTurn: true,
-          },
-        ]);
-      })
+    const dispatch = () => {
+      bound.permissionMode = permissionModeOf(parsed.data.options);
+      refreshSessionPolicy(bound, parsed.data);
+      respondResult(id, {});
+      return runSteer({
+        threadId: parsed.data.threadId,
+        sessionId: bound.sessionId,
+        input: parsed.data.input,
+        options: parsed.data.options,
+        clientRequestId: parsed.data.clientRequestId,
+      });
+    };
+    const reportSteerFailure = (error: unknown) => {
+      unknownLogLines.push(`steer-error ${String(error)}`);
+      emitDeltas(parsed.data.threadId, [{
+        kind: "provider.warning",
+        category: "general",
+        summary: "Could not deliver follow-up",
+        details: error instanceof Error ? error.message : String(error),
+        vouchedTurn: true,
+      }]);
+    };
+    if (!steerLive && (bound.retryGuardUnknown || bound.retryGuard || bound.verifyReattachedInput)) {
+      bound.verifyingTurnStart = true;
+      bound.cancelVerifyingStart = false;
+      void (async () => {
+        let claimed = true;
+        let answered = false;
+        try {
+          const guard = bound.retryGuard;
+          const ownershipError = await verifyInputOwnership(bound);
+          if (ownershipError || !inputOwnershipStillCurrent(bound, guard)) {
+            respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
+              ownershipError ?? "OpenCode may have active or pending work. Check the session before retrying or continuing.");
+            return;
+          }
+          bound.verifyReattachedInput = false;
+          delete bound.verifyingTurnStart;
+          delete bound.cancelVerifyingStart;
+          claimed = false;
+          answered = true;
+          await dispatch();
+        } catch (error) {
+          if (answered) reportSteerFailure(error);
+          else respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, error instanceof Error ? error.message : String(error));
+        } finally {
+          if (claimed) {
+            delete bound.verifyingTurnStart;
+            delete bound.cancelVerifyingStart;
+          }
+          if (startGuard) parkStartGuardOnLive(parsed.data.threadId, startGuard);
+        }
+      })();
+      return;
+    }
+    void dispatch()
+      .catch(reportSteerFailure)
       .finally(() => {
         if (startGuard) parkStartGuardOnLive(parsed.data.threadId, startGuard);
       });
@@ -3313,80 +5395,125 @@ const handlers: Record<string, (id: JsonRpcId, params: unknown) => void> = {
       );
       return;
     }
-    let stoppingLive =
-      parsed.data.intent === "interrupt"
-        ? liveTurns.get(parsed.data.threadId)
-        : undefined;
-    if (stoppingLive) {
+    if (parsed.data.intent !== "interrupt") {
+      respondResult(id, {});
+      return;
+    }
+    const stoppingLive = liveTurns.get(parsed.data.threadId);
+    const bound = sessions.get(parsed.data.threadId);
+    if (bound && bound.sessionId !== parsed.data.providerThreadId) {
+      respondError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, "OpenCode session does not match the thread.");
+      return;
+    }
+    if (bound?.verifyingTurnStart && !stoppingLive) bound.cancelVerifyingStart = true;
+    if (parsed.data.intent === "interrupt" && unconfirmedStops.has(parsed.data.providerThreadId)) {
+      respondResult(id, {});
+      return;
+    }
+    if (stoppingLive && stoppingLive.sessionId === parsed.data.providerThreadId) {
       stoppingLive.stopping = true;
+      // Only a locally-created, unrestored turn can prove no remote write was
+      // attempted. Observed/restored turns may already be running elsewhere.
+      const noDispatch = stoppingLive.promptIssued && stoppingLive.localOpening && !stoppingLive.bindOnly &&
+        !stoppingLive.initialDispatchStarted && !stoppingLive.promptAccepted && !stoppingLive.slashCommand &&
+        !stoppingLive.compactDispatched && !stoppingLive.restartAmbiguousWrite && !stoppingLive.restoredAmbiguousWrite &&
+        !stoppingLive.handoffBlocked && !stoppingLive.steerWritesInFlight && !stoppingLive.uncertainNativeSteer &&
+        !stoppingLive.admittedNativeSteers?.size && !stoppingLive.dispatchingQueued && !stoppingLive.liveChildIds.size &&
+        ![...pendingQuestion.values(), ...pendingPermission.values()].some(pending => pending.threadId === stoppingLive.threadId);
+      const stop: UnconfirmedStop = {
+        threadId: stoppingLive.threadId,
+        inputId: stoppingLive.pollUserMessageId,
+        initialPromptInFlight: stoppingLive.initialPromptInFlight,
+        ambiguousWrite: Boolean(!stoppingLive.promptIssued || stoppingLive.restartAmbiguousWrite || stoppingLive.restoredAmbiguousWrite || stoppingLive.steerWritesInFlight || stoppingLive.uncertainNativeSteer || stoppingLive.admittedNativeSteers?.size || stoppingLive.dispatchingQueued ||
+          stoppingLive.handoffBlocked || stoppingLive.ambiguousInitialPrompt ||
+          [...pendingQuestion.values(), ...pendingPermission.values()].some((pending) =>
+            pending.threadId === stoppingLive.threadId &&
+            ["sending", "uncertain", "checking"].includes(pending.response?.state ?? ""))),
+      };
+      if (!noDispatch) {
+        unconfirmedStops.set(stoppingLive.sessionId, stop);
+        persistTerminalRecovery({ version: 1, threadId: stoppingLive.threadId, sessionId: stoppingLive.sessionId,
+          state: "stopped", ...(stop.inputId ? { inputId: stop.inputId } : {}),
+          ambiguousWrite: stop.ambiguousWrite || Boolean(stop.initialPromptInFlight) || stoppingLive.stopEligibleChildIds.size > 0 });
+      }
+      // Interrupt only on the current connection, before any await. The API
+      // targets the whole session, so never enqueue this write for recovery.
+      const active = client;
+      const epoch = connectionEpoch;
+      const sessionId = stoppingLive.sessionId;
+      const evidence = stoppingLive.stopRecoveryEvidence;
+      const ownsRecoveredWork = Boolean(evidence && evidence.epoch === epoch &&
+        evidence.inputId === stoppingLive.pollUserMessageId && !stoppingLive.bindOnly &&
+        !stoppingLive.restoredOwnershipUncertain && !stoppingLive.restoredPermissionUncertain &&
+        !stoppingLive.restoredQuestionUncertain && !stoppingLive.restoredChildrenUncertain);
+      const online = !noDispatch && active && !reconnectNeeded && !reconnectPromise && !stop.ambiguousWrite && !stop.initialPromptInFlight && !stoppingLive.stopOwnershipUncertain &&
+        (!stoppingLive.recovering || ownsRecoveredWork) && !stoppingLive.recoveryUncertain && !stoppingLive.idleSeen &&
+        !stoppingLive.parentBoundaryEmitted && (stoppingLive.promptAccepted ||
+          stoppingLive.slashCommand?.accepted || stoppingLive.compactDispatched);
+      recoveryTimeout.recovered(stoppingLive);
+      if (online) {
+        stop.checking = true;
+        const parentAbort = active.abort(sessionId, boundDirectory(sessionId)).catch(() => false);
+        // Snapshot only children observed on this accepted, uninterrupted turn.
+        // Issue all writes now: neither child nor parent Stop is ever replayed.
+        const childAborts = [...stoppingLive.stopEligibleChildIds].map(childId =>
+          active.abort(childId, bound?.cwd).catch(() => false));
+        void (async () => {
+          const [interrupted, ...childrenInterrupted] = await Promise.all([parentAbort, ...childAborts]);
+          if (unconfirmedStops.get(sessionId) !== stop) return;
+          stop.checking = false;
+          const connected = client === active && connectionEpoch === epoch && !reconnectNeeded;
+          if (interrupted && connected && childrenInterrupted.every(Boolean)) {
+            unconfirmedStops.delete(sessionId);
+            retireRecoveryRecord(stop.threadId);
+          } else {
+            // A failed or ambiguous child interrupt cannot be proved by the
+            // parent's log. Keep the durable guard rather than replaying it.
+            stop.ambiguousWrite ||= childrenInterrupted.some(result => !result) || (!connected && childAborts.length > 0);
+            persistTerminalRecovery({ version: 1, threadId: stop.threadId, sessionId, state: "stopped",
+              ...(stop.inputId ? { inputId: stop.inputId } : {}), ambiguousWrite: stop.ambiguousWrite });
+            showUnconfirmedStop(stop.threadId);
+          }
+        })();
+      }
+      for (const [key, pending] of [...pendingQuestion, ...pendingPermission]) {
+        if (pending.threadId !== stoppingLive.threadId) continue;
+        pending.status = "settled";
+        delete pending.response;
+        pendingQuestion.delete(key);
+        pendingPermission.delete(key);
+      }
+      for (const [childId, child] of backgroundChildren) {
+        if (child.parentSessionId === stoppingLive.sessionId) {
+          backgroundChildren.delete(childId);
+          recoveringChildren.delete(childId);
+          pendingChildTerminals.delete(childId);
+        }
+      }
+      if (!online && !noDispatch) showUnconfirmedStop(parsed.data.threadId);
       if (stoppingLive.compactItemOpen) {
         stoppingLive.compactItemOpen = false;
         emitDeltas(parsed.data.threadId, [{ kind: "item.close", key: { channel: "compaction" }, status: "interrupted", item: { type: "compaction" } }]);
       }
-    }
-    void (async () => {
-      try {
-        if (parsed.data.intent === "interrupt") {
-          // A live compaction already owns this client. Avoid a health probe
-          // that can time out under load and trigger service recovery on Stop.
-          const active = stoppingLive?.compacting && client ? client : await ensureClient();
-          await rejectPendingPermissions(parsed.data.threadId);
-          const live = stoppingLive ?? liveTurns.get(parsed.data.threadId);
-          if (live) {
-            live.stopping = true;
-            stoppingLive = live;
-          }
-          const ids = new Set<string>([parsed.data.providerThreadId]);
-          if (live) {
-            for (const childId of live.liveChildIds) ids.add(childId);
-          }
-          for (const [childId, child] of backgroundChildren) {
-            if (child.parentSessionId === parsed.data.providerThreadId) ids.add(childId);
-          }
-          for (const sessionId of ids) {
-            try {
-              await active.abort(sessionId, boundDirectory(sessionId));
-            } catch {
-              /* already idle */
-            }
-            try {
-              // Stop descendants even after the launching turn has ended. A
-              // helper may itself have spawned background work (Mission children).
-              for (const child of await active.sessionChildren(sessionId)) ids.add(child.id);
-            } catch {
-              /* listed children are best-effort */
-            }
-          }
-          if (live && !live.parentBoundaryEmitted) {
-            live.parentBoundaryEmitted = true;
-            emitDeltas(parsed.data.threadId, [
-              ...(live.compactItemOpen ? [{ kind: "item.close" as const, key: { channel: "compaction" }, status: "interrupted" as const, item: { type: "compaction" as const } }] : []),
-              ...closeOpenedItems(live.mapState),
-              {
-                kind: "turn.boundary",
-                status: "interrupted",
-                ...liveTurnCheckpoint(live),
-              },
-            ]);
-            dropLiveTurn(parsed.data.threadId);
-          }
-        }
-        respondResult(id, {});
-      } catch (error) {
-        if (
-          stoppingLive &&
-          liveTurns.get(parsed.data.threadId) === stoppingLive &&
-          !stoppingLive.parentBoundaryEmitted
-        ) {
-          stoppingLive.stopping = false;
-        }
-        respondError(
-          id,
-          BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
-          error instanceof Error ? error.message : String(error),
-        );
+      if (noDispatch) {
+        // A preallocated ID is not a provider checkpoint until dispatch.
+        stoppingLive.pollUserMessageId = undefined;
+        stoppingLive.turnUserMessageId = undefined;
+        // Make Stop durable even if removal of the earlier active snapshot
+        // fails; closeLiveTurn will normally remove this verified record.
+        persistTerminalRecovery({ version: 1, threadId: stoppingLive.threadId,
+          sessionId: stoppingLive.sessionId, state: "verified",
+          ...(expiredTerminalEvents.get(stoppingLive.sessionId)?.size
+            ? { retiredTerminals: [...expiredTerminalEvents.get(stoppingLive.sessionId)!] } : {}) });
+        // A successor must not wait on abandoned agent/model discovery.
+        openingTurns.delete(parsed.data.threadId);
       }
-    })();
+      emitDeltas(parsed.data.threadId, closeOpenedItems(stoppingLive.mapState));
+      closeLiveTurn(parsed.data.threadId, "interrupted");
+      respondResult(id, {});
+      return;
+    }
+    respondResult(id, {});
   },
 };
 
@@ -3397,6 +5524,12 @@ async function settleIssuedTurn(
 ): Promise<void> {
   const liveAfter = liveTurns.get(threadId);
   if (!liveAfter || liveAfter.parentBoundaryEmitted || liveAfter.settling || liveAfter.stopping) return;
+  if (liveAfter.recovering || liveAfter.recoveryUncertain || recoveryTimeout.isPending(liveAfter)) return;
+  const epoch = connectionEpoch;
+  if ([...pendingQuestion.values(), ...pendingPermission.values()].some(
+    (pending) => pending.threadId === threadId && Boolean(pending.response),
+  )) return;
+  if (liveAfter.uncertainNativeSteer || liveAfter.dispatchingNativeSteers || liveAfter.pendingNativeSteers?.length) return;
   if (liveAfter.dispatchingQueued) {
     liveAfter.queuedIdleSeen = true;
     return;
@@ -3453,14 +5586,81 @@ async function settleIssuedTurn(
       );
     } catch (error) {
       liveAfter.settling = false;
-      failIssuedTurn(
-        threadId,
-        `Could not finalize OpenCode turn: ${
-          error instanceof Error ? error.message : String(error)
-        }`,
-      );
+      debugLog(`turn settlement=deferred cause=${isAbortTimeout(error) ? "timeout" : "unavailable"}`);
+      void onStreamClosed();
       return;
     }
+  }
+  if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(threadId) !== liveAfter ||
+      liveAfter.recovering || liveAfter.recoveryUncertain || recoveryTimeout.isPending(liveAfter)) {
+    liveAfter.settling = false;
+    return;
+  }
+  if ([...pendingQuestion.values()].some(
+    (pending) => pending.threadId === threadId && pending.status !== "settled",
+  )) {
+    liveAfter.settling = false;
+    return;
+  }
+  if ([...pendingPermission.values()].some(
+    (pending) => pending.threadId === threadId && pending.status !== "settled" && !pending.response,
+  )) {
+    try {
+      const currentRequests = new Map([...pendingPermission].filter(([, pending]) =>
+        pending.threadId === threadId && pending.sessionId === sessionId && !pending.response,
+      ));
+      const asks = await active.listPendingPermissions(sessionId, boundDirectory(sessionId));
+      const waitingIds = outstandingRequestIds(asks, sessionId);
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+          liveTurns.get(threadId) !== liveAfter || liveAfter.stopping || liveAfter.recovering || liveAfter.recoveryUncertain || recoveryTimeout.isPending(liveAfter) || waitingIds === undefined ||
+          [...currentRequests.values()].some((pending) => waitingIds.has(pending.requestId))) {
+        liveAfter.settling = false;
+        return;
+      }
+      for (const [id, pending] of currentRequests) {
+        if (pendingPermission.get(id) === pending && !pending.response) {
+          pendingPermission.delete(id);
+        }
+      }
+    } catch {
+      liveAfter.settling = false;
+      return;
+    }
+  }
+  if ([...pendingQuestion.values(), ...pendingPermission.values()].some(
+    (pending) => pending.threadId === threadId && Boolean(pending.response),
+  )) {
+    liveAfter.settling = false;
+    for (const [id, pending] of [...pendingQuestion, ...pendingPermission]) {
+      if (pending.threadId === threadId && pending.response && client === active && !reconnectNeeded) {
+        void deliverPendingResponse(id, pending, active);
+      }
+    }
+    return;
+  }
+  if ([...pendingQuestion.values()].some(
+    (pending) => pending.threadId === threadId && pending.status !== "settled",
+  )) {
+    liveAfter.settling = false;
+    return;
+  }
+  if ([...pendingPermission.values()].some(
+    (pending) => pending.threadId === threadId && pending.status !== "settled",
+  )) {
+    liveAfter.settling = false;
+    return;
+  }
+  if ([...pendingPermission.values()].some(
+    (pending) => pending.threadId === threadId && pending.status === "settled",
+  )) {
+    for (const [id, pending] of pendingPermission) {
+      if (pending.threadId === threadId && pending.status === "settled" && !pending.response) pendingPermission.delete(id);
+    }
+  }
+  if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+      liveTurns.get(threadId) !== liveAfter || liveAfter.stopping || liveAfter.recovering || liveAfter.recoveryUncertain || recoveryTimeout.isPending(liveAfter)) {
+    liveAfter.settling = false;
+    return;
   }
   if (liveAfter.steerRestart !== settlementRestart) {
     liveAfter.settling = false;
@@ -3477,7 +5677,7 @@ async function settleIssuedTurn(
   const leftovers: ThreadDelta[] = [];
   const streamedText = hasStreamedAgentText(liveAfter);
   debugLog(
-    `settle streamed=${streamedText} emitted=${JSON.stringify([...liveAfter.mapState.emittedText].map(([k, v]) => `${k}=${v.slice(0, 12)}`))} closed=${JSON.stringify([...liveAfter.mapState.closedTextChannels])} buffers=${JSON.stringify([...liveAfter.textBuffers.keys()])}`,
+    `settle streamed=${streamedText} emitted_count=${liveAfter.mapState.emittedText.size} closed_count=${liveAfter.mapState.closedTextChannels.size} buffer_count=${liveAfter.textBuffers.size}`,
   );
   const assistantMessages = currentAssistantMessages(liveAfter, messages);
   if (
@@ -3537,10 +5737,37 @@ async function settleIssuedTurn(
   }
   leftovers.push(...closePendingAgentText(liveAfter));
   if (leftovers.length > 0) emitDeltas(threadId, leftovers);
+  await rememberCatalogWindows(active);
+  if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+      liveTurns.get(threadId) !== liveAfter || liveAfter.stopping || liveAfter.parentBoundaryEmitted ||
+      liveAfter.recovering || liveAfter.recoveryUncertain || recoveryTimeout.isPending(liveAfter)) {
+    liveAfter.settling = false;
+    return;
+  }
+  if (liveAfter.steerRestart !== settlementRestart ||
+      [...pendingQuestion.values(), ...pendingPermission.values()].some((pending) =>
+        pending.threadId === threadId && (pending.status !== "settled" || Boolean(pending.response)),
+      )) {
+    liveAfter.settling = false;
+    return;
+  }
+  const queuedAfterCatalog = takeQueuedSteer(liveAfter);
+  if (queuedAfterCatalog) {
+    if (settlementRestart) liveAfter.steerRestart = undefined;
+    liveAfter.settling = false;
+    await flushSteerBody(threadId, sessionId, active, liveAfter, queuedAfterCatalog);
+    return;
+  }
+  // A legacy ID-less idle alone cannot retire a guard after an accepted write.
+  const owned = messages.findIndex(message => message.info.role === "user" && message.info.id === liveAfter.turnUserMessageId);
+  const tail = messages.slice(owned + 1);
+  const terminal = tail.findIndex(message => message.info.role === "idle" && message.info.outcome === "succeeded");
+  retireRetryGuardForLive(liveAfter, owned >= 0 && terminal >= 0 &&
+    !tail.slice(0, terminal).some(message => message.info.role === "user") &&
+    !tail.slice(terminal + 1).some(message => message.info.role === "user" || message.info.role === "idle"));
   liveAfter.parentBoundaryEmitted = true;
   forgetQuestions(threadId);
   dropLiveTurn(threadId);
-  await rememberCatalogWindows(active);
   emitDeltas(threadId, [
     {
       ...completedTurnBoundary(messages),
@@ -3750,30 +5977,47 @@ function stableSteerPrompt(body: Record<string, unknown>): {
   body: Record<string, unknown>;
 } {
   const messageID = nextMessageId();
-  const parts = Array.isArray(body.parts)
-    ? body.parts.map((part) =>
-        part && typeof part === "object" && typeof (part as { id?: unknown }).id !== "string"
-          ? { ...(part as Record<string, unknown>), id: nextOpenCodeId("prt") }
-          : part,
-      )
-    : body.parts;
   return {
     messageID,
-    body: { ...body, ...(parts === undefined ? {} : { parts }), messageID },
+    body: { ...body, messageID },
   };
 }
 
-function promptForLiveTurn(
+async function promptForLiveTurn(
   active: OpenCodeClient,
   sessionId: string,
   live: LiveTurn,
   body: Record<string, unknown>,
   directory?: string,
 ): Promise<void> {
-  const messageID = nextMessageId();
+  const messageID = live.dispatchingQueued || live.promptAccepted || !live.pollUserMessageId ? nextMessageId() : live.pollUserMessageId;
   live.pollUserMessageId = messageID;
   live.turnUserMessageId ??= messageID;
-  return active.promptAsync(sessionId, { ...body, messageID }, directory);
+  if (!persistLiveRecovery(live)) throw new Error("Cannot persist OpenCode recovery ownership; prompt was not sent.");
+  if (live.dispatchingQueued) {
+    live.stopEvidenceRevision = (live.stopEvidenceRevision ?? 0) + 1;
+    live.stopRecoveryEvidence = undefined;
+    live.stopOwnershipUncertain = false;
+  }
+  live.initialDispatchStarted = true;
+  live.initialPromptInFlight = true;
+  try {
+    await active.promptAsync(sessionId, { ...body, messageID }, directory);
+  } finally {
+    live.initialPromptInFlight = false;
+    const stop = unconfirmedStops.get(sessionId);
+    if (live.stopping && stop?.inputId === messageID && stop.threadId === live.threadId) {
+      stop.initialPromptInFlight = false;
+      persistTerminalRecovery({ version: 1, threadId: stop.threadId, sessionId, state: "stopped",
+        inputId: messageID, ambiguousWrite: stop.ambiguousWrite });
+      void reconcileStoppedSession(sessionId);
+    }
+  }
+  live.promptAccepted = true;
+  if (live.restartAmbiguousWrite) {
+    live.restartAmbiguousWrite = false;
+  }
+  persistLiveRecovery(live);
 }
 
 async function flushSteerBody(
@@ -3784,12 +6028,18 @@ async function flushSteerBody(
   queued: PendingPrompt,
 ): Promise<void> {
   live.dispatchingQueued = true;
+  // The idle that opened this handoff belongs to the preceding request.
+  live.idleSeen = false;
   try {
     let current: PendingPrompt | undefined = queued;
     while (current && liveTurns.get(threadId) === live && !live.stopping) {
       const previousPollId = live.pollUserMessageId;
       const previousCheckpointId = live.turnUserMessageId;
       try {
+        // This legacy handoff changes the execution boundary. A crash during
+        // its acknowledgement must not settle or replay the preceding turn.
+        live.restartAmbiguousWrite = true;
+        if (!persistLiveRecovery(live)) throw new Error("Cannot persist OpenCode recovery ownership; follow-up was not sent.");
         await promptForLiveTurn(active, sessionId, live, current.body, boundDirectory(sessionId));
         if (current.clientRequestId && liveTurns.get(threadId) === live && !live.stopping) {
           emitDeltas(threadId, [{ kind: "input.accepted", clientRequestId: current.clientRequestId }]);
@@ -3827,12 +6077,23 @@ async function flushSteerBody(
         }
         live.pollUserMessageId = previousPollId;
         live.turnUserMessageId = previousCheckpointId;
+        live.restartAmbiguousWrite = false;
+        persistLiveRecovery(live);
+        // The rejected write did not consume the later inputs. If recovery
+        // began while it was in flight, leave them in place until the prior
+        // execution is correlated again instead of sending into an outage.
+        if (live.recovering || live.recoveryUncertain || recoveryTimeout.isPending(live) || reconnectNeeded) return;
         current = takeQueuedSteer(live);
         if (!current) live.queuedIdleSeen = true;
       }
     }
   } finally {
     live.dispatchingQueued = false;
+    if (live.recovering || live.recoveryUncertain || recoveryTimeout.isPending(live) || reconnectNeeded) {
+      // An idle that raced the acknowledgement may be the shutdown gap.
+      // Recovery will prove the actual terminal before the next handoff.
+      live.queuedIdleSeen = false;
+    }
     if (live.queuedIdleSeen && !live.handoffBlocked && liveTurns.get(threadId) === live && !live.stopping) {
       live.queuedIdleSeen = false;
       await settleIssuedTurn(threadId, sessionId, active);
@@ -3882,6 +6143,141 @@ async function waitForSteerRunnerRelease(
   }
 }
 
+/** An acknowledgement means admission, not that the correction was delivered. */
+function acknowledgeNativeSteer(live: LiveTurn, prompt: PendingPrompt): void {
+  if (typeof prompt.body.messageID === "string") {
+    (live.admittedNativeSteers ??= new Set()).add(prompt.body.messageID);
+    (live.restartSteers ??= new Map()).set(prompt.body.messageID, { clientRequestId: prompt.clientRequestId, admitted: true });
+    if (!persistLiveRecovery(live)) return;
+  }
+  if (prompt.clientRequestId && usableSteerLive(live.threadId, live.sessionId) === live) {
+    emitDeltas(live.threadId, [{ kind: "input.accepted", clientRequestId: prompt.clientRequestId }]);
+  }
+}
+
+async function drainNativeSteers(live: LiveTurn): Promise<void> {
+  if (live.dispatchingNativeSteers || live.uncertainNativeSteer || !live.pendingNativeSteers?.length) return;
+  live.dispatchingNativeSteers = true;
+  try {
+    while (live.pendingNativeSteers.length && !live.uncertainNativeSteer &&
+           usableSteerLive(live.threadId, live.sessionId) === live) {
+      await openingTurns.get(live.threadId);
+      if (usableSteerLive(live.threadId, live.sessionId) !== live) return;
+      let active: OpenCodeClient;
+      try {
+        active = await ensureClient();
+      } catch {
+        // No prompt write was attempted; retain the input for the next reconciliation.
+        return;
+      }
+      if (usableSteerLive(live.threadId, live.sessionId) !== live || reconnectNeeded || live.recoveryUncertain) return;
+      if (live.ambiguousInitialPrompt || live.handoffBlocked || live.compacting) return;
+      if ([...pendingQuestion.values(), ...pendingPermission.values()].some(p =>
+        p.threadId === live.threadId && (p.status === "pending" || Boolean(p.response)))) return;
+      // Re-read the execution boundary before a correction that waited through
+      // recovery; a different client may have started newer work meanwhile.
+      if (live.recovering) {
+        const epoch = connectionEpoch;
+        try {
+          const history = await readSessionMessages(active, live.sessionId, "steer-before", RECONCILE_HISTORY_LIMIT);
+          const start = history.findIndex(message => message.info.id === live.pollUserMessageId && message.info.role === "user");
+          if (start < 0 || !lastUserBelongsToTurn(live, history) || history.slice(start + 1).some(message => message.info.role === "idle") ||
+              !await active.sessionIsRunning(live.sessionId, boundDirectory(live.sessionId)) ||
+              client !== active || connectionEpoch !== epoch || reconnectNeeded || live.recoveryUncertain ||
+              usableSteerLive(live.threadId, live.sessionId) !== live ||
+              [...pendingQuestion.values(), ...pendingPermission.values()].some(p => p.threadId === live.threadId && (p.status === "pending" || Boolean(p.response)))) return;
+        } catch { return; }
+      }
+      const current = live.pendingNativeSteers.shift()!;
+      const inputId = current.body.messageID;
+      if (typeof inputId === "string") {
+        (live.restartSteers ??= new Map()).set(inputId, { clientRequestId: current.clientRequestId, admitted: false });
+        if (!persistLiveRecovery(live)) {
+          live.restartSteers.delete(inputId);
+          emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary: "Could not deliver follow-up",
+            details: "Cannot persist recovery ownership. The correction was not sent.", vouchedTurn: true }]);
+          return;
+        }
+      }
+      live.steerWritesInFlight = (live.steerWritesInFlight ?? 0) + 1;
+      try {
+        await active.promptAsync(live.sessionId, current.body, boundDirectory(live.sessionId));
+        acknowledgeNativeSteer(live, current);
+      } catch (error) {
+        if (usableSteerLive(live.threadId, live.sessionId) !== live) return;
+        if (isRejectedSessionRequest(error)) {
+          if (typeof inputId === "string") live.restartSteers?.delete(inputId);
+          persistLiveRecovery(live);
+          emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary: "Could not deliver follow-up",
+            details: error instanceof Error ? error.message : String(error), vouchedTurn: true }]);
+        } else {
+          live.uncertainNativeSteer = current;
+          emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary: "Follow-up delivery unconfirmed",
+            details: "BB is checking whether OpenCode accepted this correction. Do not resend it.", vouchedTurn: true }]);
+        }
+      } finally {
+        live.steerWritesInFlight -= 1;
+      }
+    }
+  } finally {
+    live.dispatchingNativeSteers = false;
+  }
+}
+
+/** Match only an exact client-owned ID; absence in a snapshot is never rejection. */
+async function reconcileNativeSteers(active: OpenCodeClient, live: LiveTurn, messages: readonly HydrateMessage[]): Promise<void> {
+  if (live.restoredSteers && live.restartSteers?.size) {
+    const epoch = connectionEpoch;
+    for (const [id, steer] of live.restartSteers) {
+      if (steer.admitted || live.steerWritesInFlight || live.uncertainNativeSteer?.body.messageID === id) continue;
+      const state = await classifyNativeSteerAdmission(active, live.sessionId, id, messages);
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded || liveTurns.get(live.threadId) !== live || live.stopping) return;
+      // Another reconciliation (or a new live write) may have resolved this ID while awaiting evidence.
+      if (live.restartSteers?.get(id) !== steer || steer.admitted || live.steerWritesInFlight || live.uncertainNativeSteer?.body.messageID === id) continue;
+      if (state === "unknown") continue;
+      if (state === "cancelled") live.restartSteers.delete(id);
+      else {
+        steer.admitted = true;
+        (live.admittedNativeSteers ??= new Set()).add(id);
+      }
+      if (!persistLiveRecovery(live)) {
+        if (state === "cancelled") live.restartSteers.set(id, steer);
+        else { steer.admitted = false; live.admittedNativeSteers?.delete(id); }
+        return;
+      }
+      if (state === "admitted" && steer.clientRequestId) emitDeltas(live.threadId, [{ kind: "input.accepted", clientRequestId: steer.clientRequestId }]);
+      if (state === "cancelled") emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary: "Follow-up cancelled",
+        details: "OpenCode cancelled the pending correction.", vouchedTurn: true }]);
+    }
+  }
+  const pending = live.uncertainNativeSteer;
+  if (pending && !live.checkingNativeSteer) {
+    live.checkingNativeSteer = true;
+    const epoch = connectionEpoch;
+    try {
+      const id = pending.body.messageID;
+      const state = typeof id === "string"
+        ? await classifyNativeSteerAdmission(active, live.sessionId, id, messages)
+        : "unknown";
+      if (client !== active || connectionEpoch !== epoch || reconnectNeeded ||
+          usableSteerLive(live.threadId, live.sessionId) !== live || live.uncertainNativeSteer !== pending) return;
+      if (state !== "unknown") {
+        live.uncertainNativeSteer = undefined;
+        if (state === "admitted") acknowledgeNativeSteer(live, pending);
+        else {
+          if (typeof id === "string") live.restartSteers?.delete(id);
+          persistLiveRecovery(live);
+          emitDeltas(live.threadId, [{ kind: "provider.warning", category: "general", summary: "Follow-up cancelled",
+            details: "OpenCode cancelled the pending correction.", vouchedTurn: true }]);
+        }
+      }
+    } finally {
+      live.checkingNativeSteer = false;
+    }
+  }
+  if (!live.uncertainNativeSteer && !live.recoveryUncertain) void drainNativeSteers(live);
+}
+
 async function runSteer(args: {
   threadId: string;
   sessionId: string;
@@ -3902,13 +6298,8 @@ async function runSteer(args: {
     ]);
     return;
   }
-  const acknowledgeInput = (): void => {
-    if (!args.clientRequestId) return;
-    emitDeltas(args.threadId, [
-      { kind: "input.accepted", clientRequestId: args.clientRequestId },
-    ]);
-  };
   const present = liveTurns.get(args.threadId);
+  if (present) present.inputVersion = (present.inputVersion ?? 0) + 1;
   const live = usableSteerLive(args.threadId, args.sessionId);
   // turn/steer means the sender chose steer: always inject. "Queue" is a
   // separate BB message mode that BB delivers as a new turn after idle.
@@ -3923,29 +6314,10 @@ async function runSteer(args: {
     return;
   }
 
-  // OpenCode V2 steers natively: the inbox delivers the correction into the
-  // running turn at the next step, so the live turn simply keeps streaming.
-  try {
-    await openingTurns.get(args.threadId);
-    if (usableSteerLive(args.threadId, args.sessionId) !== live) return;
-    const active = await ensureClient();
-    await active.promptAsync(
-      args.sessionId,
-      { ...built.body, delivery: "steer" },
-      boundDirectory(args.sessionId),
-    );
-    acknowledgeInput();
-  } catch (error) {
-    emitDeltas(args.threadId, [
-      {
-        kind: "provider.warning",
-        category: "general",
-        summary: "Could not deliver follow-up",
-        details: error instanceof Error ? error.message : String(error),
-        vouchedTurn: true,
-      },
-    ]);
-  }
+  // BB owns queue mode; only explicit turn/steer corrections enter this inbox.
+  const stable = stableSteerPrompt({ ...built.body, delivery: "steer" });
+  (live.pendingNativeSteers ??= []).push({ body: stable.body, clientRequestId: args.clientRequestId });
+  await drainNativeSteers(live);
 }
 
 function runOpeningPrompt(args: Parameters<typeof runPrompt>[0]): Promise<void> {
@@ -4090,7 +6462,13 @@ async function runCompact(args: {
     if (!model) {
       throw new Error("No OpenCode model available to compact");
     }
-    await args.active.summarize(args.sessionId, model);
+    live.compactDispatched = true;
+    live.initialDispatchStarted = true;
+    try {
+      await args.active.summarize(args.sessionId, model);
+    } finally {
+      live.compactDispatched = false;
+    }
     if (liveTurns.get(args.threadId) !== live || live.stopping) return;
     live.compactItemOpen = false;
     emitDeltas(args.threadId, [
@@ -4199,8 +6577,15 @@ async function runPrompt(args: {
   }
   const live = liveTurns.get(args.threadId);
   if (!live) return;
+  live.localOpening = !existing;
   live.promptIssued = true;
+  live.clientRequestId = args.clientRequestId;
   live.compacting = isCompactRequest(args.input);
+  if (!live.compacting) live.pollUserMessageId = live.turnUserMessageId = nextMessageId();
+  if (!persistLiveRecovery(live)) {
+    failIssuedTurn(args.threadId, "Cannot persist OpenCode recovery ownership; prompt was not sent.");
+    return;
+  }
   if (args.clientRequestId) {
     emitDeltas(args.threadId, [
       {
@@ -4214,12 +6599,14 @@ async function runPrompt(args: {
   try {
     active = await ensureClient();
   } catch (error) {
+    if (liveTurns.get(args.threadId) !== live || live.stopping) return;
     failIssuedTurn(
       args.threadId,
       error instanceof Error ? error.message : String(error),
     );
     return;
   }
+  if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
   if (live.compacting) {
     if (liveTurns.get(args.threadId) !== live || live.stopping) return;
     await runCompact({
@@ -4233,15 +6620,29 @@ async function runPrompt(args: {
   const options = providerOptions(args.options);
   const requested =
     typeof options.agent === "string" ? options.agent : undefined;
-  const agents = await listAgentsFor(active, args.sessionId, requested);
-  const resolved = await resolveSelectableAgent({
-    active,
-    agents,
-    requested,
-    fallback:
-      typeof options.defaultAgent === "string" ? options.defaultAgent : undefined,
-    sessionId: args.sessionId,
-  });
+  let agents: OpenCodeAgent[];
+  try {
+    agents = await listAgentsFor(active, args.sessionId, requested);
+  } catch (error) {
+    if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
+    throw error;
+  }
+  if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
+  let resolved: Awaited<ReturnType<typeof resolveSelectableAgent>>;
+  try {
+    resolved = await resolveSelectableAgent({
+      active,
+      agents,
+      requested,
+      fallback:
+        typeof options.defaultAgent === "string" ? options.defaultAgent : undefined,
+      sessionId: args.sessionId,
+    });
+  } catch (error) {
+    if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
+    throw error;
+  }
+  if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
   if (!resolved.ok) {
     failIssuedTurn(args.threadId, resolved.reason);
     return;
@@ -4255,6 +6656,7 @@ async function runPrompt(args: {
         active,
         resolved.inheritSession,
       );
+  if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
   if (!model.ok) {
     failIssuedTurn(args.threadId, model.reason);
     return;
@@ -4283,23 +6685,65 @@ async function runPrompt(args: {
       const listed = await active.listCommands(cwd);
       const matched = matchListedCommand(slash.name, listed);
       if (matched && !isOpenCodeCompactCommand(matched.name)) {
-        await active.sessionCommand(
-          args.sessionId,
-          {
-            command: matched.name,
-            arguments: slash.arguments,
-            agent: built.prompt.agent,
-            ...(model.id ? { model: model.id } : {}),
-            ...(variant ? { variant } : {}),
-          },
-          cwd,
-        );
+        // The command API does not expose a caller-supplied message ID. Keep
+        // a pre-dispatch history boundary rather than inventing one or retrying.
+        const history = await readSessionMessages(active, args.sessionId, "command-before", RECONCILE_HISTORY_LIMIT);
+        if (liveTurns.get(args.threadId) !== live || live.stopping) return;
+        const last = history.at(-1);
+        if (last && !last.info.id) throw new Error("OpenCode command history has no boundary ID");
+        const command: SlashCommandState = {
+          previousMessageId: last?.info.id,
+          emptyHistory: history.length === 0,
+          accepted: false,
+        };
+        // The command endpoint cannot accept our preallocated input ID.
+        live.pollUserMessageId = undefined;
+        live.turnUserMessageId = undefined;
+        live.restartAmbiguousWrite = true;
+        if (!persistLiveRecovery(live)) throw new Error("Cannot persist OpenCode recovery ownership; command was not sent.");
+        live.slashCommand = command;
+        live.handoffBlocked = true;
+        live.initialDispatchStarted = true;
+        try {
+          await active.sessionCommand(
+            args.sessionId,
+            {
+              command: matched.name,
+              arguments: slash.arguments,
+              agent: built.prompt.agent,
+              ...(model.id ? { model: model.id } : {}),
+              ...(variant ? { variant } : {}),
+            },
+            cwd,
+          );
+          command.accepted = true;
+          live.handoffBlocked = false;
+          if (live.idleSeen && client) await syncLiveTurnParts(args.sessionId);
+        } catch (error) {
+          if (isRejectedSessionRequest(error)) {
+            live.slashCommand = undefined;
+            live.handoffBlocked = false;
+            throw error;
+          }
+          // A lost response says nothing about whether the command ran.
+          live.handoffBlocked = true;
+          emitDeltas(args.threadId, [{
+            kind: "provider.warning",
+            category: "general",
+            summary: "OpenCode command outcome unknown",
+            details: "Check the OpenCode session before retrying. This command will not be sent again automatically.",
+            vouchedTurn: true,
+          }]);
+          void onStreamClosed();
+          return;
+        }
         // V2 `command` returns once queued; live events stream the run and
         // `session.idle` closes the turn, exactly like a normal prompt.
         return;
       }
     }
     const appendix = formatSkillAppendix(configuredSkillRoots);
+    if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted || live.stopping) return;
     const system = [built.prompt.system, appendix].filter(Boolean).join("\n\n");
     const prompt = system
       ? { ...built.prompt, system }
@@ -4315,15 +6759,17 @@ async function runPrompt(args: {
       sessions.get(args.threadId)?.cwd,
     );
   } catch (error) {
-    failIssuedTurn(
-      args.threadId,
-      error instanceof Error ? error.message : String(error),
-    );
-    try {
-      await replayHydrate(args.threadId, args.sessionId, active);
-    } catch {
-      /* restore is best-effort */
+    if (liveTurns.get(args.threadId) !== live || live.parentBoundaryEmitted) return;
+    if (!isRejectedSessionRequest(error) && live.pollUserMessageId) {
+      // The write may have reached OpenCode. Preserve its identity, never
+      // resend it, and wait for that exact message before settling the turn.
+      live.ambiguousInitialPrompt = true;
+      live.handoffBlocked = true;
+      void onStreamClosed();
+      return;
     }
+    failIssuedTurn(args.threadId, error instanceof Error ? error.message : String(error));
+    try { await replayHydrate(args.threadId, args.sessionId, active); } catch { /* best-effort */ }
   }
 }
 
@@ -4346,79 +6792,26 @@ export function handleLine(line: string): void {
   };
   if (typeof method !== "string") {
     if (typeof id === "string" && pendingQuestion.has(id)) {
-      const pending = pendingQuestion.get(id);
-      if (pending?.status !== "pending") return;
-      const active = client;
-      if (!active) {
-        pendingQuestion.delete(id);
-        failIssuedTurn(
-          pending.threadId,
-          "OpenCode disconnected before the question was answered",
-        );
-        return;
-      }
-      pending.status = "answering";
+      const pending = pendingQuestion.get(id)!;
+      if (pending.status !== "pending" || pending.response) return;
+      if (error !== undefined || !result || typeof result !== "object") return;
       const resolution =
-        result && typeof result === "object"
-          ? (result as {
-              kind?: unknown;
-              answers?: Record<string, { selected?: string[]; freeText?: string }>;
-            })
-          : undefined;
-      const settle =
-        resolution?.kind === "user_answer"
-          ? active.replyQuestion({
-              requestID: pending.requestId,
-              sessionID: pending.sessionId,
-              answers: answersForOpenCode(pending.payload, resolution),
-              directory: boundDirectory(pending.sessionId),
-            })
-          : active.rejectQuestion({
-              requestID: pending.requestId,
-              sessionID: pending.sessionId,
-              directory: boundDirectory(pending.sessionId),
-            });
-      void settle
-        .then(() => {
-          pending.status = "settled";
-        })
-        .catch(async (cause) => {
-          pendingQuestion.delete(id);
-          await active
-            .rejectQuestion({
-              requestID: pending.requestId,
-              sessionID: pending.sessionId,
-              directory: boundDirectory(pending.sessionId),
-            })
-            .catch(() => undefined);
-          failIssuedTurn(
-            pending.threadId,
-            `Could not answer OpenCode question: ${
-              cause instanceof Error ? cause.message : String(cause)
-            }`,
-          );
-        });
+        result as {
+          kind?: unknown;
+          answers?: Record<string, { selected?: string[]; freeText?: string }>;
+        };
+      if (resolution.kind !== "user_answer") return;
+      queueResponse(id, pending, { kind: "question-answer", answers: answersForOpenCode(pending.payload, resolution), state: "queued" });
       return;
     }
     if (typeof id === "string" && pendingPermission.has(id)) {
-      const pending = pendingPermission.get(id);
-      pendingPermission.delete(id);
-      if (pending && result && typeof result === "object") {
+      const pending = pendingPermission.get(id)!;
+      if (pending.status !== "pending" || pending.response) return;
+      if (error === undefined && result && typeof result === "object") {
         const decision = (result as { decision?: unknown }).decision;
         const reply =
           typeof decision === "string" ? decisionToReply(decision) : undefined;
-        if (reply && client) {
-          void client
-            .replyPermission({
-              requestID: pending.requestId,
-              sessionID: pending.sessionId,
-              reply,
-              directory: boundDirectory(pending.sessionId),
-            })
-            .catch(() => {
-              /* fail closed */
-            });
-        }
+        if (reply) queueResponse(id, pending, { kind: "permission", reply, state: "queued" });
       }
     }
     return;
@@ -4435,7 +6828,8 @@ export function handleLine(line: string): void {
 }
 
 function disposeBridgeRuntime(): void {
-  stopManagedPluginActivation();
+  cancelReconnect();
+  recoveryTimeout.dispose();
   titleWatchEpoch += 1;
   if (titleTimer) {
     clearInterval(titleTimer);
@@ -4444,10 +6838,19 @@ function disposeBridgeRuntime(): void {
   dropSubscriptions();
   sessions.clear();
   sessionToThread.clear();
-  for (const id of [...liveTurns.keys()]) dropLiveTurn(id);
+  expiredRecoverySessions.clear();
+  expiredRecoveryRecords.clear();
+  expiredTerminalEvents.clear();
+  unconfirmedStops.clear();
+  for (const id of [...liveTurns.keys()]) dropLiveTurn(id, false);
+  retiredBbTurnIds.clear();
+  configuredSkillRoots = [];
   openingTurns.clear();
+  backgroundChildren.clear();
+  recoveringChildren.clear();
   pendingPermission.clear();
   pendingQuestion.clear();
+  pendingChildTerminals.clear();
   lastTitles.clear();
   userPinnedTitles.clear();
   lastRevertCursors.clear();
@@ -4462,7 +6865,6 @@ function disposeBridgeRuntime(): void {
   modelContextWindows.clear();
   lastPromptedModels.clear();
   lastPromptedModel = undefined;
-  reconnecting = false;
   client = undefined;
 }
 
@@ -4478,6 +6880,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   start(context) {
     dataDir = context.dataDir;
+    recoveryStorageEnabled = true;
   },
   onClose: disposeBridgeRuntime,
   onSigterm: disposeBridgeRuntimeAndExit,

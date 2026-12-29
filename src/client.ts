@@ -55,6 +55,10 @@ export interface OpenCodeClient {
   sessionMessages(id: string, limit?: number, before?: string): Promise<
     Array<{ info: Record<string, unknown>; parts: Array<Record<string, unknown>> }>
   >;
+  /** Public durable log, when retained by this server; false means unknown. */
+  sessionLog?(id: string): Promise<{ retained: boolean; events: Array<{ id?: string; type: string; data?: Record<string, unknown> }> }>;
+  /** Pending inbox items only; an absent item is not proof of rejection. */
+  sessionInbox?(id: string): Promise<unknown[]>;
   prompt(
     id: string,
     body: Record<string, unknown>,
@@ -65,7 +69,7 @@ export interface OpenCodeClient {
     body: Record<string, unknown>,
     directory?: string,
   ): Promise<void>;
-  abort(id: string, directory?: string): Promise<void>;
+  abort(id: string, directory?: string): Promise<boolean>;
   revert(id: string, body: Record<string, unknown>): Promise<unknown>;
   unrevert(id: string): Promise<unknown>;
   revertCommit(id: string): Promise<void>;
@@ -153,6 +157,15 @@ export function isRejectedSessionRequest(error: unknown): boolean {
     (typeof status === "number" && status >= 400 && status < 500 && status !== 408 && status !== 429);
 }
 
+/** A transport or authentication failure is not proof that a session is gone. */
+export function isMissingSession(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const failure = error as { _tag?: string; name?: string; status?: number; statusCode?: number; cause?: { status?: number; _tag?: string } };
+  return failure._tag === "SessionNotFoundError" || failure._tag === "Session.NotFoundError" ||
+    failure.name === "SessionNotFoundError" || failure.cause?._tag === "Session.NotFoundError" ||
+    (failure.status ?? failure.statusCode ?? failure.cause?.status) === 404;
+}
+
 const MODEL_CATALOG_WARMUP_RETRY_MS = 150;
 /** V2 rejects `limit` above 200 on message lists. */
 const MESSAGE_PAGE_MAX = 200;
@@ -180,11 +193,17 @@ async function withTimeout<T>(
 
 /** Service auth headers per base URL, recorded by process attach. */
 const endpointHeaders = new Map<string, Record<string, string>>();
+const endpointGenerations = new Map<string, number>();
+const clientGenerations = new WeakMap<OpenCodeClient, number>();
 
 export function rememberEndpointHeaders(
   url: string,
   headers: Record<string, string> | undefined,
 ): void {
+  const previous = endpointHeaders.get(url)?.authorization;
+  if (previous !== headers?.authorization) {
+    endpointGenerations.set(url, (endpointGenerations.get(url) ?? 0) + 1);
+  }
   if (headers) endpointHeaders.set(url, headers);
   else endpointHeaders.delete(url);
 }
@@ -411,6 +430,8 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
     void (async () => {
       try {
         for await (const event of sdk.event.subscribe({ signal: controller.signal } as never)) {
+          // A buffered event from the previous stream can outlive unsubscribe.
+          if (controller.signal.aborted || stream !== controller) break;
           const raw = event as unknown as Rec;
           const eventData = raw.data as Rec | undefined;
           const waiter = compactWaiters.get(String(eventData?.sessionID));
@@ -425,9 +446,9 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
           }
         }
         if (!controller.signal.aborted) emit({ type: "server.disconnected" });
-      } catch (error) {
+      } catch {
         if (!controller.signal.aborted) {
-          debugLog(`sse error ${String(error)}`);
+          debugLog("sse error");
           emit({ type: "server.disconnected" });
         }
       } finally {
@@ -516,6 +537,28 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       }
       return limit === undefined ? converted : converted.slice(-limit);
     },
+    async sessionLog(id) {
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), OPENCODE_SETUP_MS);
+      try {
+        const events: Array<{ id?: string; type: string; data?: Record<string, unknown> }> = [];
+        let synced = false;
+        for await (const event of sdk.session.log({ sessionID: id, follow: false }, { signal: controller.signal })) {
+          if (event.type === "log.synced") { synced = true; break; }
+          const raw = event as unknown as { id?: string; type: string; data?: Record<string, unknown> };
+          events.push({ id: raw.id, type: raw.type, data: raw.data });
+        }
+        return { retained: synced && events.length > 0, events };
+      } finally {
+        clearTimeout(timeout);
+        controller.abort();
+      }
+    },
+    async sessionInbox(id) {
+      const items = await withTimeout(sdk.session.inbox.list({ sessionID: id } as never), OPENCODE_SETUP_MS, "session.inbox.list");
+      if (!Array.isArray(items)) throw new Error("Invalid inbox list");
+      return items.map((item) => ({ id: item.id, type: item.type, delivery: item.delivery }));
+    },
     async prompt(id, body) {
       await send(id, body, "steer");
       return {};
@@ -526,7 +569,8 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       await withTimeout(send(id, body, delivery), OPENCODE_PROMPT_MS, "session.prompt");
     },
     async abort(id) {
-      await withTimeout(sdk.session.interrupt({ sessionID: id }), OPENCODE_REPLY_MS, "session.interrupt");
+      const result = await withTimeout(sdk.session.interrupt({ sessionID: id }), OPENCODE_REPLY_MS, "session.interrupt");
+      return result.interrupted;
     },
     async revert(id, body) {
       const messageID = typeof body.messageID === "string" ? body.messageID : "";
@@ -621,11 +665,11 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
         model: body.model,
         variant: body.variant,
       });
-      await sdk.session.command({
+      await withTimeout(sdk.session.command({
         sessionID: id,
         name: body.command,
         text: body.arguments ?? "",
-      } as never);
+      } as never), OPENCODE_PROMPT_MS, "session.command");
       return {};
     },
     async replyPermission({ requestID, sessionID, reply }) {
@@ -642,17 +686,18 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
         const list = Array.isArray(result) ? result : (result.data ?? []);
         return list.map(v1PermissionAsk);
       }
-      const list = (await sdk.permission.list({ sessionID })) as unknown as unknown[];
-      return (Array.isArray(list) ? list : []).map(v1PermissionAsk);
+      const list = await withTimeout(sdk.permission.list({ sessionID }), OPENCODE_SETUP_MS, "permission.list");
+      if (!Array.isArray(list)) throw new Error("Invalid permission list");
+      return list.map(v1PermissionAsk);
     },
     async replyQuestion({ requestID, sessionID, answers }) {
       if (!answers) {
-        await sdk.session.form.cancel({ sessionID, formID: requestID } as never);
+        await withTimeout(sdk.session.form.cancel({ sessionID, formID: requestID } as never), OPENCODE_REPLY_MS, "form.cancel");
         return;
       }
       let fields = questionFields.get(requestID);
       if (!fields) {
-        const detail = (await sdk.session.form.get({ sessionID, formID: requestID } as never)) as unknown as Rec;
+        const detail = await withTimeout(sdk.session.form.get({ sessionID, formID: requestID } as never), OPENCODE_SETUP_MS, "form.get") as unknown as Rec;
         fields = (Array.isArray(detail.fields) ? detail.fields : []).map((f) => ({
           key: String((f as Rec).key),
           type: String((f as Rec).type),
@@ -672,12 +717,13 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
       questionFields.delete(requestID);
     },
     async rejectQuestion({ requestID, sessionID }) {
-      await sdk.session.form.cancel({ sessionID, formID: requestID } as never);
+      await withTimeout(sdk.session.form.cancel({ sessionID, formID: requestID } as never), OPENCODE_REPLY_MS, "form.cancel");
       questionFields.delete(requestID);
     },
     async listPendingQuestions(sessionID) {
-      const forms = (await sdk.session.form.list({ sessionID })) as unknown as unknown[];
-      return (Array.isArray(forms) ? forms : []).flatMap((form) => {
+      const forms = await withTimeout(sdk.session.form.list({ sessionID }), OPENCODE_SETUP_MS, "form.list");
+      if (!Array.isArray(forms)) throw new Error("Invalid form list");
+      return forms.flatMap((form) => {
         const ask = v1QuestionAsk(form);
         if (!ask) return [];
         questionFields.set(String(ask.id), ask._fields as Array<{ key: string; type: string }>);
@@ -689,7 +735,10 @@ function wrap(url: string, sdk: Sdk): OpenCodeClient {
     },
     async sessionIsRunning(id) {
       const active = await withTimeout(sdk.session.active(), OPENCODE_SETUP_MS, "session.active");
-      return Boolean(active && typeof active === "object" && id in active);
+      if (!active || typeof active !== "object" || Array.isArray(active)) {
+        throw new Error("OpenCode session.active returned an invalid response");
+      }
+      return id in active;
     },
     async summarize(id) {
       startStream();
@@ -772,8 +821,10 @@ export function acquireClient(
   url: string,
 ): OpenCodeClient {
   const existing = cache.get(url);
-  if (existing) return existing;
+  const generation = endpointGenerations.get(url) ?? 0;
+  if (existing && clientGenerations.get(existing) === generation) return existing;
   const created = factory(url);
+  clientGenerations.set(created, generation);
   cache.set(url, created);
   return created;
 }
